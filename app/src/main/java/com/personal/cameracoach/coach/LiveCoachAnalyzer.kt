@@ -14,6 +14,7 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.personal.cameracoach.sensor.LevelState
 import java.io.Closeable
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -36,6 +37,7 @@ class LiveCoachAnalyzer(
     private val isFrontCamera = AtomicBoolean(false)
     private val isEnabled = AtomicBoolean(true)
     private val closed = AtomicBoolean(false)
+    private val frameErrorReported = AtomicBoolean(false)
 
     private var lastAnalyzedAtMs = 0L
     private val modelLock = Any()
@@ -111,7 +113,13 @@ class LiveCoachAnalyzer(
                     )
                 }
             } finally {
-                uprightBitmap.recycle()
+                if (!uprightBitmap.isRecycled) {
+                    uprightBitmap.recycle()
+                }
+            }
+        } catch (t: Throwable) {
+            if (frameErrorReported.compareAndSet(false, true)) {
+                onModelError("Coach frame error: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "unknown"}")
             }
         } finally {
             imageProxy.close()
@@ -136,16 +144,20 @@ class LiveCoachAnalyzer(
             FaceLandmarker.createFromOptions(context, options).also { faceLandmarker = it }
         } catch (t: Throwable) {
             faceLoadFailed = true
-            onModelError("Face coach unavailable: ${t.localizedMessage ?: "model load failed"}")
+            onModelError("Face coach unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
             return null
         }
 
         return try {
-            val mpImage = BitmapImageBuilder(bitmap).build()
+            val argbBitmap = ensureArgb8888(bitmap)
+            val mpImage = BitmapImageBuilder(argbBitmap).build()
             val result = try {
                 detector.detect(mpImage)
             } finally {
                 mpImage.close()
+                if (argbBitmap !== bitmap) {
+                    argbBitmap.recycle()
+                }
             }
             val landmarks = result.faceLandmarks().firstOrNull() ?: return null
             if (landmarks.size < 264) return null
@@ -198,16 +210,20 @@ class LiveCoachAnalyzer(
             PoseLandmarker.createFromOptions(context, options).also { poseLandmarker = it }
         } catch (t: Throwable) {
             poseLoadFailed = true
-            onModelError("Pose coach unavailable: ${t.localizedMessage ?: "model load failed"}")
+            onModelError("Pose coach unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
             return null
         }
 
         return try {
-            val mpImage = BitmapImageBuilder(bitmap).build()
+            val argbBitmap = ensureArgb8888(bitmap)
+            val mpImage = BitmapImageBuilder(argbBitmap).build()
             val result = try {
                 detector.detect(mpImage)
             } finally {
                 mpImage.close()
+                if (argbBitmap !== bitmap) {
+                    argbBitmap.recycle()
+                }
             }
             val landmarks = result.landmarks().firstOrNull() ?: return null
             if (landmarks.size < 33) return null
@@ -271,28 +287,27 @@ class LiveCoachAnalyzer(
         }
     }
 
+    private fun ensureArgb8888(bitmap: Bitmap): Bitmap {
+        if (bitmap.config == Bitmap.Config.ARGB_8888) return bitmap
+        return bitmap.copy(Bitmap.Config.ARGB_8888, false)
+    }
+
     private fun imageProxyToUprightBitmap(imageProxy: ImageProxy): Bitmap? {
         val plane = imageProxy.planes.firstOrNull() ?: return null
-        val buffer = plane.buffer
-        buffer.rewind()
+        val packed = RgbaBufferPacker.pack(
+            buffer = plane.buffer,
+            width = imageProxy.width,
+            height = imageProxy.height,
+            pixelStride = plane.pixelStride,
+            rowStride = plane.rowStride
+        ) ?: return null
 
-        val width = imageProxy.width
-        val height = imageProxy.height
-        val pixelStride = plane.pixelStride
-        val rowStride = plane.rowStride
-        val rowPadding = rowStride - pixelStride * width
-
-        val rawBitmap = if (rowPadding == 0) {
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-                copyPixelsFromBuffer(buffer)
-            }
-        } else {
-            val paddedWidth = width + rowPadding / pixelStride
-            val padded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-            padded.copyPixelsFromBuffer(buffer)
-            val cropped = Bitmap.createBitmap(padded, 0, 0, width, height)
-            padded.recycle()
-            cropped
+        val rawBitmap = Bitmap.createBitmap(
+            imageProxy.width,
+            imageProxy.height,
+            Bitmap.Config.ARGB_8888
+        ).apply {
+            copyPixelsFromBuffer(ByteBuffer.wrap(packed))
         }
 
         val rotation = imageProxy.imageInfo.rotationDegrees

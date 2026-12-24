@@ -17,14 +17,18 @@ import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
- * CameraX [ImageAnalysis.Analyzer] running at ~5–8 fps with stale frames dropped via
+ * CameraX [ImageAnalysis.Analyzer] running at ~6 fps with stale frames dropped via
  * [ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST].
  *
- * - [CoachMode.PORTRAIT]: runs `face_landmarker.task` ONLY.
- * - [CoachMode.FULL_BODY]: runs `pose_landmarker_lite.task` ONLY.
- * - [CoachMode.FOOD] & [CoachMode.SCENERY]: runs NO ML models (lighting, tilt, saliency, steadiness only).
+ * Optimized for smooth preview FPS on MediaTek Dimensity 6300:
+ * - Reuses RGBA byte buffers across frames (minimal GC churn).
+ * - Samples luminance directly from the packed ByteArray (zero getPixel JNI calls).
+ * - Skips Bitmap creation altogether in Food/Scenery modes unless a "Coach Me" snapshot is requested.
+ * - Uses fast nearest-neighbor rotation when feeding MediaPipe's internal 192–256px models.
  */
 class LiveCoachAnalyzer(
     private val context: Context,
@@ -36,15 +40,28 @@ class LiveCoachAnalyzer(
     private val currentMode = AtomicReference(CoachMode.PORTRAIT)
     private val isFrontCamera = AtomicBoolean(false)
     private val isEnabled = AtomicBoolean(true)
+    private val isPaused = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val frameErrorReported = AtomicBoolean(false)
 
     private var lastAnalyzedAtMs = 0L
     private val modelLock = Any()
+    private val snapshotLock = Any()
     private var faceLandmarker: FaceLandmarker? = null
     private var poseLandmarker: PoseLandmarker? = null
     private var faceLoadFailed = false
     private var poseLoadFailed = false
+
+    // Reusable analysis scratch buffers (single-thread analyzer executor only).
+    private var reusablePackedBytes: ByteArray? = null
+    private var reusableRowBytes: ByteArray? = null
+
+    // Latest raw frame snapshot retained for instant "Coach Me" capture (capped copy on demand).
+    private var latestRgbaCopy: ByteArray? = null
+    private var latestWidth = 0
+    private var latestHeight = 0
+    private var latestRotation = 0
+    private var latestFront = false
 
     fun updateConfig(mode: CoachMode, frontCamera: Boolean, enabled: Boolean) {
         currentMode.set(mode)
@@ -52,72 +69,185 @@ class LiveCoachAnalyzer(
         isEnabled.set(enabled)
     }
 
+    fun setPausedForIdeas(paused: Boolean) {
+        isPaused.set(paused)
+    }
+
+    /**
+     * Returns an upright, screen-oriented snapshot of the most recent live camera frame,
+     * resized so its longest edge is at most [maxDimensionPx].
+     */
+    fun captureLatestFrame(maxDimensionPx: Int = 512): Bitmap? {
+        val bytes: ByteArray
+        val width: Int
+        val height: Int
+        val rotation: Int
+        val mirror: Boolean
+
+        synchronized(snapshotLock) {
+            val src = latestRgbaCopy ?: return null
+            if (latestWidth <= 0 || latestHeight <= 0) return null
+            bytes = src.copyOf()
+            width = latestWidth
+            height = latestHeight
+            rotation = latestRotation
+            mirror = latestFront
+        }
+
+        val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+        }
+
+        val rotW = if (rotation == 90 || rotation == 270) height else width
+        val rotH = if (rotation == 90 || rotation == 270) width else height
+        val longest = max(rotW, rotH)
+        val scale = if (longest > maxDimensionPx) maxDimensionPx.toFloat() / longest.toFloat() else 1f
+
+        val matrix = Matrix().apply {
+            if (rotation != 0) postRotate(rotation.toFloat())
+            if (mirror) postScale(-1f, 1f)
+            if (scale < 1f) postScale(scale, scale)
+        }
+
+        val result = if (matrix.isIdentity) {
+            rawBitmap
+        } else {
+            val transformed = Bitmap.createBitmap(
+                rawBitmap,
+                0,
+                0,
+                rawBitmap.width,
+                rawBitmap.height,
+                matrix,
+                true
+            )
+            if (transformed !== rawBitmap) {
+                rawBitmap.recycle()
+            }
+            transformed
+        }
+
+        // Guard rounding edge cases so output never exceeds maxDimensionPx.
+        val finalMax = max(result.width, result.height)
+        if (finalMax > maxDimensionPx) {
+            val downScale = maxDimensionPx.toFloat() / finalMax.toFloat()
+            val nw = (result.width * downScale).roundToInt().coerceAtLeast(1)
+            val nh = (result.height * downScale).roundToInt().coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(result, nw, nh, true)
+            if (scaled !== result) result.recycle()
+            return scaled
+        }
+        return result
+    }
+
     override fun analyze(imageProxy: ImageProxy) {
         try {
-            if (closed.get() || !isEnabled.get()) return
+            if (closed.get() || !isEnabled.get() || isPaused.get()) return
 
             val now = SystemClock.elapsedRealtime()
-            // 140 ms minimum gap caps throughput at ~7.1 fps (inside the 5–8 fps target).
+            // 165 ms minimum gap targets ~6.0 fps (middle of 5–8 fps range) for higher preview smoothness.
             if (now - lastAnalyzedAtMs < MIN_ANALYSIS_INTERVAL_MS) return
             lastAnalyzedAtMs = now
 
-            val mode = currentMode.get()
+            val plane = imageProxy.planes.firstOrNull() ?: return
+            val width = imageProxy.width
+            val height = imageProxy.height
+            val rotation = imageProxy.imageInfo.rotationDegrees
+            val requiredSize = width * height * 4
+            val rowLen = width * 4
+
+            if (reusablePackedBytes?.size != requiredSize) {
+                reusablePackedBytes = ByteArray(requiredSize)
+            }
+            if (reusableRowBytes?.size != rowLen) {
+                reusableRowBytes = ByteArray(rowLen)
+            }
+
+            val packed = RgbaBufferPacker.pack(
+                buffer = plane.buffer,
+                width = width,
+                height = height,
+                pixelStride = plane.pixelStride,
+                rowStride = plane.rowStride,
+                reusableOutput = reusablePackedBytes,
+                reusableRow = reusableRowBytes
+            ) ?: return
+
             val front = isFrontCamera.get()
-            val uprightBitmap = imageProxyToUprightBitmap(imageProxy) ?: return
+            synchronized(snapshotLock) {
+                if (latestRgbaCopy?.size != packed.size) {
+                    latestRgbaCopy = ByteArray(packed.size)
+                }
+                System.arraycopy(packed, 0, latestRgbaCopy!!, 0, packed.size)
+                latestWidth = width
+                latestHeight = height
+                latestRotation = rotation
+                latestFront = front
+            }
 
-            try {
-                // Sample luminance BEFORE MediaPipe runs because MPImage.close() may recycle uprightBitmap.
-                val lumaGrid = FrameMetricsExtractor.sampleLumaGrid(uprightBitmap)
-                var faceMetrics: FaceMetrics? = null
-                var poseMetrics: PoseMetrics? = null
-                var subjectBox: FrameMetricsExtractor.SubjectBox? = null
+            val mode = currentMode.get()
+            // Fast direct byte-array luma grid (zero Bitmap.getPixel calls, immune to MPImage recycling).
+            val lumaGrid = FrameMetricsExtractor.sampleLumaGridFromRgba(
+                rgbaBytes = packed,
+                rawWidth = width,
+                rawHeight = height,
+                rotationDegrees = rotation
+            )
 
-                if (mode.usesFaceModel) {
-                    faceMetrics = runFaceLandmarker(uprightBitmap)
-                    faceMetrics?.let {
-                        subjectBox = FrameMetricsExtractor.SubjectBox(
-                            minX = it.minRawX,
-                            maxX = it.maxRawX,
-                            minY = it.minY,
-                            maxY = it.maxY
-                        )
+            var faceMetrics: FaceMetrics? = null
+            var poseMetrics: PoseMetrics? = null
+            var subjectBox: FrameMetricsExtractor.SubjectBox? = null
+
+            if (mode.usesFaceModel || mode.usesPoseModel) {
+                val uprightBitmap = packedRgbaToUprightBitmap(packed, width, height, rotation)
+                try {
+                    if (mode.usesFaceModel) {
+                        faceMetrics = runFaceLandmarker(uprightBitmap)
+                        faceMetrics?.let {
+                            subjectBox = FrameMetricsExtractor.SubjectBox(
+                                minX = it.minRawX,
+                                maxX = it.maxRawX,
+                                minY = it.minY,
+                                maxY = it.maxY
+                            )
+                        }
+                    } else {
+                        poseMetrics = runPoseLandmarker(uprightBitmap)
+                        poseMetrics?.let {
+                            subjectBox = FrameMetricsExtractor.SubjectBox(
+                                minX = it.minRawX,
+                                maxX = it.maxRawX,
+                                minY = it.minY,
+                                maxY = it.maxY
+                            )
+                        }
                     }
-                } else if (mode.usesPoseModel) {
-                    poseMetrics = runPoseLandmarker(uprightBitmap)
-                    poseMetrics?.let {
-                        subjectBox = FrameMetricsExtractor.SubjectBox(
-                            minX = it.minRawX,
-                            maxX = it.maxRawX,
-                            minY = it.minY,
-                            maxY = it.maxY
-                        )
+                } finally {
+                    if (!uprightBitmap.isRecycled) {
+                        uprightBitmap.recycle()
                     }
                 }
+            }
 
-                val lighting = FrameMetricsExtractor.extractLighting(lumaGrid, subjectBox)
-                val saliency = if (!mode.usesFaceModel && !mode.usesPoseModel) {
-                    FrameMetricsExtractor.extractSaliency(lumaGrid)
-                } else {
-                    SaliencyMetrics()
-                }
+            val lighting = FrameMetricsExtractor.extractLighting(lumaGrid, subjectBox)
+            val saliency = if (!mode.usesFaceModel && !mode.usesPoseModel) {
+                FrameMetricsExtractor.extractSaliency(lumaGrid)
+            } else {
+                SaliencyMetrics()
+            }
 
-                if (!closed.get()) {
-                    onFrameAnalyzed(
-                        CoachFrameInput(
-                            mode = mode,
-                            isFrontCamera = front,
-                            levelState = levelStateProvider(),
-                            lighting = lighting,
-                            saliency = saliency,
-                            face = faceMetrics,
-                            pose = poseMetrics
-                        )
+            if (!closed.get() && !isPaused.get()) {
+                onFrameAnalyzed(
+                    CoachFrameInput(
+                        mode = mode,
+                        isFrontCamera = front,
+                        levelState = levelStateProvider(),
+                        lighting = lighting,
+                        saliency = saliency,
+                        face = faceMetrics,
+                        pose = poseMetrics
                     )
-                }
-            } finally {
-                if (!uprightBitmap.isRecycled) {
-                    uprightBitmap.recycle()
-                }
+                )
             }
         } catch (t: Throwable) {
             if (frameErrorReported.compareAndSet(false, true)) {
@@ -177,7 +307,6 @@ class LiveCoachAnalyzer(
                 if (y > maxY) maxY = y
             }
 
-            // Expand slightly upward above forehead mesh to approximate crown/hairline.
             val faceSpanY = (maxY - minY).coerceAtLeast(0.05f)
             val crownTopY = minY - faceSpanY * 0.14f
             val eyeLineY = (landmarks[33].y() + landmarks[263].y()) * 0.5f
@@ -294,29 +423,20 @@ class LiveCoachAnalyzer(
         return bitmap.copy(Bitmap.Config.ARGB_8888, false)
     }
 
-    private fun imageProxyToUprightBitmap(imageProxy: ImageProxy): Bitmap? {
-        val plane = imageProxy.planes.firstOrNull() ?: return null
-        val packed = RgbaBufferPacker.pack(
-            buffer = plane.buffer,
-            width = imageProxy.width,
-            height = imageProxy.height,
-            pixelStride = plane.pixelStride,
-            rowStride = plane.rowStride
-        ) ?: return null
-
-        val rawBitmap = Bitmap.createBitmap(
-            imageProxy.width,
-            imageProxy.height,
-            Bitmap.Config.ARGB_8888
-        ).apply {
+    private fun packedRgbaToUprightBitmap(
+        packed: ByteArray,
+        width: Int,
+        height: Int,
+        rotation: Int
+    ): Bitmap {
+        val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
             copyPixelsFromBuffer(ByteBuffer.wrap(packed))
         }
-
-        val rotation = imageProxy.imageInfo.rotationDegrees
         if (rotation == 0) return rawBitmap
 
         val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-        val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+        // filter = false is significantly faster for CPU-bound MediaPipe downscaled input.
+        val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, false)
         if (rotated !== rawBitmap) {
             rawBitmap.recycle()
         }
@@ -337,10 +457,13 @@ class LiveCoachAnalyzer(
             faceLandmarker = null
             poseLandmarker = null
         }
+        synchronized(snapshotLock) {
+            latestRgbaCopy = null
+        }
     }
 
     companion object {
-        const val MIN_ANALYSIS_INTERVAL_MS = 140L
+        const val MIN_ANALYSIS_INTERVAL_MS = 165L
         private const val FACE_MODEL_ASSET = "face_landmarker.task"
         private const val POSE_MODEL_ASSET = "pose_landmarker_lite.task"
     }

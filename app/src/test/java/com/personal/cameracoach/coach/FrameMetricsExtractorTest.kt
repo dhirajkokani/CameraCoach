@@ -39,4 +39,24 @@ class FrameMetricsExtractorTest {
         assertTrue(saliency.horizonStrength > 0.5f)
         assertEquals(0.5f, saliency.strongestHorizonY ?: -1f, 0.1f)
     }
+
+    @Test
+    fun sampleLumaGridFromRgba_handlesRotation90() {
+        // 2x2 raw RGBA: left column bright white, right column black.
+        // Rotating 90 deg CW puts the bright column on the TOP row!
+        val rgba = byteArrayOf(
+            // row 0: (0,0)=white, (1,0)=black
+            255.toByte(), 255.toByte(), 255.toByte(), 255.toByte(),
+            0, 0, 0, 255.toByte(),
+            // row 1: (0,1)=white, (1,1)=black
+            255.toByte(), 255.toByte(), 255.toByte(), 255.toByte(),
+            0, 0, 0, 255.toByte()
+        )
+        val grid = FrameMetricsExtractor.sampleLumaGridFromRgba(rgba, 2, 2, rotationDegrees = 90)
+        assertEquals(FrameMetricsExtractor.GRID_W, grid.width)
+        assertEquals(FrameMetricsExtractor.GRID_H, grid.height)
+        val topMean = (0 until grid.width).map { grid.values[it] }.average()
+        val bottomMean = (0 until grid.width).map { grid.values[(grid.height - 1) * grid.width + it] }.average()
+        assertTrue("Expected bright top row ($topMean) > dark bottom row ($bottomMean)", topMean > 0.9 && bottomMean < 0.1)
+    }
 }

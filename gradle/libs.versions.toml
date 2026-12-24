@@ -1,6 +1,6 @@
 [versions]
 agp = "8.13.2"
-kotlin = "2.2.10"
+kotlin = "2.3.21"
 coreKtx = "1.17.0"
 activityCompose = "1.12.4"
 lifecycle = "2.10.0"
@@ -32,6 +32,7 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipeTasksVision" }
+mediapipe-tasks-retrieval = { group = "com.google.mediapipe", name = "tasks-retrieval", version.ref = "mediapipeTasksVision" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

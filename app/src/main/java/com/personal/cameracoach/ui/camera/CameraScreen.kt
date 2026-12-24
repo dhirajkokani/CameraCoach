@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.view.PreviewView
@@ -44,7 +45,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Exposure
 import androidx.compose.material.icons.outlined.FlashAuto
 import androidx.compose.material.icons.outlined.FlashOff
@@ -73,9 +76,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
@@ -105,12 +110,18 @@ import com.personal.cameracoach.camera.CameraUiState
 import com.personal.cameracoach.camera.CameraViewModel
 import com.personal.cameracoach.camera.FlashOption
 import com.personal.cameracoach.coach.LiveCoachAnalyzer
+import com.personal.cameracoach.ideas.ShotIdeasCoordinator
+import com.personal.cameracoach.ideas.StyleGalleryStore
 import com.personal.cameracoach.sensor.LevelSensorManager
+import com.personal.cameracoach.ui.ideas.ShotIdeasSheet
+import com.personal.cameracoach.ui.ideas.ShotIdeasUiState
+import com.personal.cameracoach.ui.ideas.rememberStyleBitmap
 import com.personal.cameracoach.ui.theme.CameraAmber
 import com.personal.cameracoach.ui.theme.CameraEmerald
 import com.personal.cameracoach.ui.theme.CameraSurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -198,8 +209,20 @@ fun CameraScreen(
     val previewView = remember(context) {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            // PERFORMANCE uses SurfaceView hardware overlay for much smoother preview FPS on MediaTek.
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
+    }
+
+    val coroutineScope = rememberCoroutineScope()
+    val ideasCoordinator = remember(context) { ShotIdeasCoordinator(context.applicationContext) }
+    var ideasState by remember {
+        mutableStateOf(
+            ShotIdeasUiState(
+                modelInfo = ideasCoordinator.currentModelInfo(),
+                stylePhotos = ideasCoordinator.listStylePhotos()
+            )
+        )
     }
 
     var cameraSwitchRotation by remember { mutableStateOf(0f) }
@@ -248,6 +271,135 @@ fun CameraScreen(
                 mainExecutor.execute { viewModel.showError(errorMsg) }
             }
         )
+    }
+
+    val modelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            ideasState = ideasState.copy(
+                isBusy = true,
+                errorText = null,
+                statusText = "Copying model into private app storage…"
+            )
+            val result = withContext(Dispatchers.IO) {
+                ideasCoordinator.importModel(uri) { copied, total ->
+                    val copiedMb = copied / (1024L * 1024L)
+                    val msg = if (total > 0L) {
+                        val totalMb = total / (1024L * 1024L)
+                        "Importing model… $copiedMb / $totalMb MB"
+                    } else {
+                        "Importing model… $copiedMb MB"
+                    }
+                    mainExecutor.execute {
+                        ideasState = ideasState.copy(statusText = msg)
+                    }
+                }
+            }
+            ideasState = result.fold(
+                onSuccess = { info ->
+                    ideasState.copy(
+                        isBusy = false,
+                        statusText = null,
+                        errorText = null,
+                        modelInfo = info,
+                        lastResult = null
+                    )
+                },
+                onFailure = { err ->
+                    ideasState.copy(
+                        isBusy = false,
+                        statusText = null,
+                        errorText = "Model import failed: ${err.localizedMessage ?: err.javaClass.simpleName}"
+                    )
+                }
+            )
+        }
+    }
+
+    val stylePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(StyleGalleryStore.MAX_PHOTOS)
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            ideasState = ideasState.copy(
+                isBusy = true,
+                errorText = null,
+                statusText = "Saving resized private thumbnails…"
+            )
+            val updated = withContext(Dispatchers.IO) {
+                ideasCoordinator.importStylePhotos(uris) { done, total ->
+                    mainExecutor.execute {
+                        ideasState = ideasState.copy(
+                            statusText = "Saving private thumbnails ($done/$total)…"
+                        )
+                    }
+                }
+            }
+            ideasState = ideasState.copy(
+                isBusy = false,
+                statusText = null,
+                stylePhotos = updated
+            )
+        }
+    }
+
+    val runCoachMe: () -> Unit = {
+        coroutineScope.launch {
+            val snapshot = withContext(Dispatchers.Default) {
+                liveCoachAnalyzer.captureLatestFrame(maxDimensionPx = 512)
+            }
+            if (snapshot == null) {
+                ideasState = ideasState.copy(
+                    errorText = "Wait a moment for the live camera frame, then try again."
+                )
+                return@launch
+            }
+
+            liveCoachAnalyzer.setPausedForIdeas(true)
+            ideasState = ideasState.copy(
+                isBusy = true,
+                errorText = null,
+                statusText = "Preparing EmbeddingGemma 2…"
+            )
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    try {
+                        ideasCoordinator.analyzeFrame(
+                            frame512 = snapshot,
+                            sourceMode = ideasState.sourceMode,
+                            onStatus = { status ->
+                                mainExecutor.execute {
+                                    ideasState = ideasState.copy(statusText = status)
+                                }
+                            }
+                        )
+                    } finally {
+                        if (!snapshot.isRecycled) snapshot.recycle()
+                    }
+                }
+                ideasState = result.fold(
+                    onSuccess = { ideas ->
+                        ideasState.copy(
+                            isBusy = false,
+                            statusText = null,
+                            errorText = null,
+                            lastResult = ideas
+                        )
+                    },
+                    onFailure = { err ->
+                        ideasState.copy(
+                            isBusy = false,
+                            statusText = null,
+                            errorText = err.localizedMessage ?: err.javaClass.simpleName
+                        )
+                    }
+                )
+            } finally {
+                liveCoachAnalyzer.setPausedForIdeas(false)
+            }
+        }
     }
 
     // Keep analyzer config synced instantly when mode or lens changes (no CameraX rebind for mode switch).
@@ -307,6 +459,7 @@ fun CameraScreen(
     }
 
     val lastThumbnail = rememberLastPhotoThumbnail(context, uiState.lastCapturedUri)
+    val ghostGuideBitmap = rememberStyleBitmap(ideasState.activeGuidePhoto?.filePath)
 
     Box(
         modifier = Modifier
@@ -326,6 +479,18 @@ fun CameraScreen(
                     }
                 }
         )
+
+        // Optional translucent My Style framing guide overlay
+        if (ghostGuideBitmap != null) {
+            Image(
+                bitmap = ghostGuideBitmap.asImageBitmap(),
+                contentDescription = "My Style framing guide",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(0.28f)
+            )
+        }
 
         // Rule-of-thirds overlay
         if (uiState.showGrid) {
@@ -382,7 +547,7 @@ fun CameraScreen(
             )
         }
 
-        // Bottom controls column (status/tip pill + exposure slider + shutter row)
+        // Bottom controls column (status/tip pill + Coach Me button + exposure slider + shutter row)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -431,6 +596,79 @@ fun CameraScreen(
                 )
             }
 
+            // Compact "Coach Me" button + optional active style guide dismiss chip
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 6.dp)
+            ) {
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .border(1.dp, CameraEmerald.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            ideasState = ideasState.copy(
+                                isVisible = true,
+                                modelInfo = ideasCoordinator.currentModelInfo(),
+                                stylePhotos = ideasCoordinator.listStylePhotos()
+                            )
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = CameraEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.coach_me),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (ideasState.activeGuidePhoto != null) {
+                    Surface(
+                        color = Color(0xCC0F172A),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                ideasState = ideasState.copy(activeGuidePhoto = null)
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Guide",
+                                color = CameraEmerald,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Hide guide",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             if (uiState.supportsExposureCompensation) {
                 ExposureSliderBar(
                     uiState = uiState,
@@ -463,6 +701,51 @@ fun CameraScreen(
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     cameraSwitchRotation += 180f
                     viewModel.switchCamera()
+                }
+            )
+        }
+
+        if (ideasState.isVisible) {
+            ShotIdeasSheet(
+                state = ideasState,
+                onDismiss = {
+                    ideasState = ideasState.copy(isVisible = false)
+                },
+                onSelectSourceMode = { mode ->
+                    ideasState = ideasState.copy(
+                        sourceMode = mode,
+                        errorText = null
+                    )
+                },
+                onImportModelClick = {
+                    modelPickerLauncher.launch(arrayOf("*/*"))
+                },
+                onRunCoachMe = runCoachMe,
+                onPickStylePhotos = {
+                    stylePickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                onRemoveStylePhoto = { id ->
+                    val updated = ideasCoordinator.removeStylePhoto(id)
+                    ideasState = ideasState.copy(
+                        stylePhotos = updated,
+                        activeGuidePhoto = ideasState.activeGuidePhoto?.takeIf { it.id != id }
+                    )
+                },
+                onClearStylePhotos = {
+                    ideasCoordinator.clearStylePhotos()
+                    ideasState = ideasState.copy(
+                        stylePhotos = emptyList(),
+                        activeGuidePhoto = null,
+                        lastResult = null
+                    )
+                },
+                onToggleGuidePhoto = { photo ->
+                    ideasState = ideasState.copy(
+                        activeGuidePhoto = photo,
+                        isVisible = if (photo != null) false else ideasState.isVisible
+                    )
                 }
             )
         }

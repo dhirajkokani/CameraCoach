@@ -12,8 +12,8 @@ android {
         applicationId = "com.personal.cameracoach"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.3.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -107,6 +107,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.mediapipe.tasks.vision)
+    implementation(libs.mediapipe.tasks.retrieval)
 
     testImplementation(libs.junit)
 }

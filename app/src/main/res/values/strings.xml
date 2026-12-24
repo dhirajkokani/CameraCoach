@@ -19,4 +19,5 @@
     <string name="photo_saved">Saved to Gallery</string>
     <string name="auto_shutter_on">Auto-shutter ON</string>
     <string name="auto_shutter_off">Auto-shutter OFF</string>
+    <string name="coach_me">Coach Me</string>
 </resources>

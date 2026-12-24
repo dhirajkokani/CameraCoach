@@ -25,6 +25,60 @@ object FrameMetricsExtractor {
         val values: FloatArray
     )
 
+    /**
+     * Fast path: reads directly from a packed RGBA_8888 [ByteArray] matching upright orientation
+     * (or rotated logically in-place) with zero Bitmap.getPixel() JNI overhead.
+     */
+    fun sampleLumaGridFromRgba(
+        rgbaBytes: ByteArray,
+        rawWidth: Int,
+        rawHeight: Int,
+        rotationDegrees: Int
+    ): LumaGrid {
+        if (rawWidth <= 0 || rawHeight <= 0 || rgbaBytes.size < rawWidth * rawHeight * 4) {
+            return LumaGrid(0, 0, FloatArray(0))
+        }
+        val values = FloatArray(GRID_W * GRID_H)
+        val rot = ((rotationDegrees % 360) + 360) % 360
+        val outW = if (rot == 90 || rot == 270) rawHeight else rawWidth
+        val outH = if (rot == 90 || rot == 270) rawWidth else rawHeight
+
+        for (gy in 0 until GRID_H) {
+            val oy = (((gy + 0.5f) / GRID_H) * outH).toInt().coerceIn(0, outH - 1)
+            val rowOffset = gy * GRID_W
+            for (gx in 0 until GRID_W) {
+                val ox = (((gx + 0.5f) / GRID_W) * outW).toInt().coerceIn(0, outW - 1)
+                // Map upright coordinate (ox, oy) back to raw unrotated buffer coordinate (rx, ry).
+                val rx: Int
+                val ry: Int
+                when (rot) {
+                    90 -> {
+                        rx = oy
+                        ry = rawHeight - 1 - ox
+                    }
+                    180 -> {
+                        rx = rawWidth - 1 - ox
+                        ry = rawHeight - 1 - oy
+                    }
+                    270 -> {
+                        rx = rawWidth - 1 - oy
+                        ry = ox
+                    }
+                    else -> {
+                        rx = ox
+                        ry = oy
+                    }
+                }
+                val idx = (ry * rawWidth + rx) * 4
+                val r = rgbaBytes[idx].toInt() and 0xFF
+                val g = rgbaBytes[idx + 1].toInt() and 0xFF
+                val b = rgbaBytes[idx + 2].toInt() and 0xFF
+                values[rowOffset + gx] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+            }
+        }
+        return LumaGrid(GRID_W, GRID_H, values)
+    }
+
     fun sampleLumaGrid(bitmap: Bitmap): LumaGrid {
         val w = bitmap.width
         val h = bitmap.height
@@ -33,10 +87,10 @@ object FrameMetricsExtractor {
         }
         val values = FloatArray(GRID_W * GRID_H)
         for (gy in 0 until GRID_H) {
-            val py = (((gy + 0.5f) / GRID_H) * (h - 1)).toInt().coerceIn(0, h - 1)
+            val py = (((gy + 0.5f) / GRID_H) * h).toInt().coerceIn(0, h - 1)
             val rowOffset = gy * GRID_W
             for (gx in 0 until GRID_W) {
-                val px = (((gx + 0.5f) / GRID_W) * (w - 1)).toInt().coerceIn(0, w - 1)
+                val px = (((gx + 0.5f) / GRID_W) * w).toInt().coerceIn(0, w - 1)
                 values[rowOffset + gx] = pixelLuminance(bitmap.getPixel(px, py))
             }
         }

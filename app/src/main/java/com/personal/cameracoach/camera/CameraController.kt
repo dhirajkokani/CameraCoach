@@ -111,7 +111,7 @@ class CameraController(private val context: Context) {
                     val analysisResolutionSelector = ResolutionSelector.Builder()
                         .setResolutionStrategy(
                             ResolutionStrategy(
-                                Size(480, 640),
+                                Size(320, 480),
                                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                             )
                         )

@@ -12,8 +12,8 @@ android {
         applicationId = "com.personal.cameracoach"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -74,6 +74,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += "task"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -102,6 +106,7 @@ dependencies {
     implementation(libs.androidx.camera.view)
 
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.mediapipe.tasks.vision)
 
     testImplementation(libs.junit)
 }

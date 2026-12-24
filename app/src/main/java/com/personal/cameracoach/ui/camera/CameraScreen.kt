@@ -14,11 +14,13 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,6 +54,8 @@ import androidx.compose.material.icons.outlined.GridOff
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.ScreenRotationAlt
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.TimerOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,7 +80,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -98,6 +104,7 @@ import com.personal.cameracoach.camera.CameraController
 import com.personal.cameracoach.camera.CameraUiState
 import com.personal.cameracoach.camera.CameraViewModel
 import com.personal.cameracoach.camera.FlashOption
+import com.personal.cameracoach.coach.LiveCoachAnalyzer
 import com.personal.cameracoach.sensor.LevelSensorManager
 import com.personal.cameracoach.ui.theme.CameraAmber
 import com.personal.cameracoach.ui.theme.CameraEmerald
@@ -201,8 +208,59 @@ fun CameraScreen(
         label = "switchCameraAngle"
     )
 
-    // Lifecycle-aware sensor & orientation tracking.
-    DisposableEffect(lifecycleOwner, levelSensorManager, cameraController) {
+    val savedText = stringResource(R.string.photo_saved)
+    val captureErrorText = stringResource(R.string.error_capture_failed)
+    val noStockCameraText = stringResource(R.string.error_no_stock_camera)
+    val autoShutterOnText = stringResource(R.string.auto_shutter_on)
+    val autoShutterOffText = stringResource(R.string.auto_shutter_off)
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+
+    val triggerCapture: () -> Unit = remember(cameraController, viewModel, savedText, captureErrorText, view) {
+        {
+            if (!viewModel.uiState.value.isCapturing) {
+                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                viewModel.onCaptureStarted()
+                cameraController.capturePhoto(
+                    onSaved = { uri -> viewModel.onPhotoSaved(uri, savedText) },
+                    onError = { err ->
+                        viewModel.onCaptureError(
+                            err.localizedMessage?.let { "$captureErrorText: $it" } ?: captureErrorText
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    val liveCoachAnalyzer = remember(context, levelSensorManager, viewModel, mainExecutor) {
+        LiveCoachAnalyzer(
+            context = context.applicationContext,
+            levelStateProvider = { levelSensorManager.levelState.value },
+            onFrameAnalyzed = { frameInput ->
+                mainExecutor.execute {
+                    val shouldCapture = viewModel.onCoachFrame(frameInput)
+                    if (shouldCapture) {
+                        triggerCapture()
+                    }
+                }
+            },
+            onModelError = { errorMsg ->
+                mainExecutor.execute { viewModel.showError(errorMsg) }
+            }
+        )
+    }
+
+    // Keep analyzer config synced instantly when mode or lens changes (no CameraX rebind for mode switch).
+    LaunchedEffect(uiState.coachMode, uiState.lensFacing, uiState.coachEnabled) {
+        liveCoachAnalyzer.updateConfig(
+            mode = uiState.coachMode,
+            frontCamera = uiState.lensFacing == CameraSelector.LENS_FACING_FRONT,
+            enabled = uiState.coachEnabled
+        )
+    }
+
+    // Lifecycle-aware sensor, orientation, analyzer & CameraX cleanup.
+    DisposableEffect(lifecycleOwner, levelSensorManager, cameraController, liveCoachAnalyzer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -225,7 +283,8 @@ fun CameraScreen(
             lifecycleOwner.lifecycle.removeObserver(observer)
             levelSensorManager.stop()
             cameraController.stopOrientationTracking()
-            cameraController.unbind()
+            liveCoachAnalyzer.close()
+            cameraController.release()
         }
     }
 
@@ -237,6 +296,7 @@ fun CameraScreen(
             previewView = previewView,
             lensFacing = uiState.lensFacing,
             flashOption = uiState.flashOption,
+            analyzer = liveCoachAnalyzer,
             onCapabilitiesReady = { capabilities ->
                 viewModel.onCapabilitiesReady(capabilities)
             },
@@ -247,9 +307,6 @@ fun CameraScreen(
     }
 
     val lastThumbnail = rememberLastPhotoThumbnail(context, uiState.lastCapturedUri)
-    val savedText = stringResource(R.string.photo_saved)
-    val captureErrorText = stringResource(R.string.error_capture_failed)
-    val noStockCameraText = stringResource(R.string.error_no_stock_camera)
 
     Box(
         modifier = Modifier
@@ -286,28 +343,46 @@ fun CameraScreen(
         // Brief shutter flash feedback
         ShutterFlashOverlay(flashTick = uiState.shutterFlashTick)
 
-        // Top controls bar
-        TopControlBar(
-            uiState = uiState,
-            hasLevelSensor = levelSensorManager.isSensorAvailable,
-            onToggleFlash = {
-                val next = viewModel.toggleFlash()
-                cameraController.setFlashOption(next)
-            },
-            onToggleGrid = { viewModel.toggleGrid() },
-            onToggleLevel = { viewModel.toggleLevel() },
-            onOpenStockCamera = {
-                if (!openStockCamera(context)) {
-                    viewModel.showError(noStockCameraText)
-                }
-            },
+        // Top controls bar + Coach mode strip
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TopControlBar(
+                uiState = uiState,
+                hasLevelSensor = levelSensorManager.isSensorAvailable,
+                onToggleFlash = {
+                    val next = viewModel.toggleFlash()
+                    cameraController.setFlashOption(next)
+                },
+                onToggleGrid = { viewModel.toggleGrid() },
+                onToggleLevel = { viewModel.toggleLevel() },
+                onToggleAutoShutter = {
+                    val turningOn = !uiState.autoShutterEnabled
+                    viewModel.toggleAutoShutter()
+                    viewModel.showInfo(if (turningOn) autoShutterOnText else autoShutterOffText)
+                },
+                onOpenStockCamera = {
+                    if (!openStockCamera(context)) {
+                        viewModel.showError(noStockCameraText)
+                    }
+                }
+            )
 
-        // Bottom controls column (status pill + exposure slider + shutter row)
+            CoachModeSelector(
+                selectedMode = uiState.coachMode,
+                onSelectMode = { mode ->
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    viewModel.selectCoachMode(mode)
+                }
+            )
+        }
+
+        // Bottom controls column (status/tip pill + exposure slider + shutter row)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -322,24 +397,38 @@ fun CameraScreen(
                 exit = fadeOut()
             ) {
                 uiState.message?.let { message ->
+                    val isToastNeutral = message == autoShutterOnText || message == autoShutterOffText
                     Surface(
-                        color = if (uiState.isErrorMessage) {
+                        color = if (uiState.isErrorMessage && !isToastNeutral) {
                             Color(0xDD991B1B)
                         } else {
                             Color(0xCC0F172A)
                         },
                         shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.padding(bottom = 10.dp)
+                        modifier = Modifier.padding(bottom = 8.dp)
                     ) {
                         Text(
                             text = message,
-                            color = if (uiState.isErrorMessage) Color.White else CameraEmerald,
+                            color = if (uiState.isErrorMessage && !isToastNeutral) {
+                                Color.White
+                            } else {
+                                CameraEmerald
+                            },
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                         )
                     }
                 }
+            }
+
+            if (uiState.coachEnabled) {
+                LiveCoachTipPill(
+                    tip = uiState.activeTip,
+                    autoShutterEnabled = uiState.autoShutterEnabled,
+                    autoShutterProgress = uiState.autoShutterProgress,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
             }
 
             if (uiState.supportsExposureCompensation) {
@@ -355,7 +444,7 @@ fun CameraScreen(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 8.dp)
+                        .padding(horizontal = 24.dp, vertical = 6.dp)
                 )
             }
 
@@ -363,23 +452,13 @@ fun CameraScreen(
 
             BottomCaptureBar(
                 isCapturing = uiState.isCapturing,
+                autoShutterEnabled = uiState.autoShutterEnabled,
+                autoShutterProgress = uiState.autoShutterProgress,
                 lastCapturedUri = uiState.lastCapturedUri,
                 lastThumbnail = lastThumbnail,
                 switchIconAngle = switchIconAngle,
                 onOpenLastPhoto = { uri -> openInGallery(context, uri) },
-                onShutterClick = {
-                    if (uiState.isCapturing) return@BottomCaptureBar
-                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    viewModel.onCaptureStarted()
-                    cameraController.capturePhoto(
-                        onSaved = { uri -> viewModel.onPhotoSaved(uri, savedText) },
-                        onError = { err ->
-                            viewModel.onCaptureError(
-                                err.localizedMessage?.let { "$captureErrorText: $it" } ?: captureErrorText
-                            )
-                        }
-                    )
-                },
+                onShutterClick = triggerCapture,
                 onSwitchCamera = {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     cameraSwitchRotation += 180f
@@ -397,6 +476,7 @@ private fun TopControlBar(
     onToggleFlash: () -> Unit,
     onToggleGrid: () -> Unit,
     onToggleLevel: () -> Unit,
+    onToggleAutoShutter: () -> Unit,
     onOpenStockCamera: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -408,7 +488,7 @@ private fun TopControlBar(
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             val flashIcon = when (uiState.flashOption) {
                 FlashOption.OFF -> Icons.Outlined.FlashOff
@@ -443,6 +523,13 @@ private fun TopControlBar(
                     onClick = onToggleLevel
                 )
             }
+
+            ControlIconButton(
+                icon = if (uiState.autoShutterEnabled) Icons.Outlined.Timer else Icons.Outlined.TimerOff,
+                contentDescription = stringResource(R.string.cd_auto_shutter),
+                tint = if (uiState.autoShutterEnabled) CameraAmber else Color.White.copy(alpha = 0.78f),
+                onClick = onToggleAutoShutter
+            )
 
             Spacer(
                 modifier = Modifier
@@ -536,6 +623,8 @@ private fun ExposureSliderBar(
 @Composable
 private fun BottomCaptureBar(
     isCapturing: Boolean,
+    autoShutterEnabled: Boolean,
+    autoShutterProgress: Float,
     lastCapturedUri: Uri?,
     lastThumbnail: Bitmap?,
     switchIconAngle: Float,
@@ -579,36 +668,61 @@ private fun BottomCaptureBar(
             }
         }
 
-        // Tactile Shutter button
+        // Tactile Shutter button with optional auto-shutter progress ring
         val interactionSource = remember { MutableInteractionSource() }
         val isPressed by interactionSource.collectIsPressedAsState()
         val buttonScale by animateFloatAsState(
             targetValue = if (isPressed) 0.90f else 1.0f,
             label = "shutterScale"
         )
+        val animatedSweep by animateFloatAsState(
+            targetValue = if (autoShutterEnabled) autoShutterProgress * 360f else 0f,
+            label = "autoShutterArc"
+        )
 
         Box(
             modifier = Modifier
-                .size(78.dp)
-                .scale(buttonScale)
-                .border(4.dp, Color.White, CircleShape)
-                .padding(6.dp)
-                .clip(CircleShape)
-                .background(if (isCapturing) Color.White.copy(alpha = 0.65f) else Color.White)
-                .clickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    enabled = !isCapturing,
-                    onClick = onShutterClick
-                ),
+                .size(84.dp)
+                .scale(buttonScale),
             contentAlignment = Alignment.Center
         ) {
-            if (isCapturing) {
-                CircularProgressIndicator(
-                    color = Color.Black,
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(24.dp)
-                )
+            if (animatedSweep > 1f) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawArc(
+                        color = CameraEmerald,
+                        startAngle = -90f,
+                        sweepAngle = animatedSweep,
+                        useCenter = false,
+                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(74.dp)
+                    .border(
+                        width = 4.dp,
+                        color = if (animatedSweep > 1f) CameraEmerald.copy(alpha = 0.55f) else Color.White,
+                        shape = CircleShape
+                    )
+                    .padding(6.dp)
+                    .clip(CircleShape)
+                    .background(if (isCapturing) Color.White.copy(alpha = 0.65f) else Color.White)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        enabled = !isCapturing,
+                        onClick = onShutterClick
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isCapturing) {
+                    CircularProgressIndicator(
+                        color = Color.Black,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
         }
 

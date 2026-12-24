@@ -1,9 +1,14 @@
 package com.personal.cameracoach.camera
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.camera.core.CameraSelector
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.personal.cameracoach.coach.CoachEngine
+import com.personal.cameracoach.coach.CoachFrameInput
+import com.personal.cameracoach.coach.CoachMode
+import com.personal.cameracoach.coach.TipStabilizer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,6 +20,12 @@ class CameraViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private val tipStabilizer = TipStabilizer(
+        holdDurationMs = 1000L,
+        autoShutterHoldMs = 1200L,
+        autoShutterCooldownMs = 3000L
+    )
 
     private var focusIdCounter = 0L
 
@@ -42,6 +53,7 @@ class CameraViewModel : ViewModel() {
     }
 
     fun switchCamera() {
+        tipStabilizer.reset()
         _uiState.update { current ->
             val nextLens = if (current.lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
@@ -51,9 +63,56 @@ class CameraViewModel : ViewModel() {
             current.copy(
                 lensFacing = nextLens,
                 exposureIndex = 0,
-                focusIndicator = null
+                focusIndicator = null,
+                activeTip = null,
+                autoShutterProgress = 0f
             )
         }
+    }
+
+    fun selectCoachMode(mode: CoachMode) {
+        tipStabilizer.reset()
+        _uiState.update {
+            it.copy(
+                coachMode = mode,
+                activeTip = null,
+                autoShutterProgress = 0f
+            )
+        }
+    }
+
+    fun toggleAutoShutter() {
+        tipStabilizer.reset()
+        _uiState.update {
+            it.copy(
+                autoShutterEnabled = !it.autoShutterEnabled,
+                autoShutterProgress = 0f
+            )
+        }
+    }
+
+    /**
+     * Evaluates a single frame from LiveCoachAnalyzer and stabilizes the tip for ~1 s.
+     * Returns true when optional auto-shutter should fire right now.
+     */
+    fun onCoachFrame(input: CoachFrameInput): Boolean {
+        val snapshot = _uiState.value
+        if (!snapshot.coachEnabled) return false
+
+        val candidate = CoachEngine.evaluate(input)
+        val stabilized = tipStabilizer.update(
+            candidate = candidate,
+            nowMs = SystemClock.elapsedRealtime(),
+            autoShutterEnabled = snapshot.autoShutterEnabled && !snapshot.isCapturing
+        )
+
+        _uiState.update {
+            it.copy(
+                activeTip = stabilized.tip,
+                autoShutterProgress = stabilized.autoShutterProgress
+            )
+        }
+        return stabilized.triggerAutoShutter
     }
 
     fun toggleGrid() {
@@ -95,6 +154,7 @@ class CameraViewModel : ViewModel() {
         _uiState.update { current ->
             current.copy(
                 isCapturing = true,
+                autoShutterProgress = 0f,
                 shutterFlashTick = current.shutterFlashTick + 1L
             )
         }
@@ -126,6 +186,15 @@ class CameraViewModel : ViewModel() {
             it.copy(
                 message = errorMessage,
                 isErrorMessage = true
+            )
+        }
+    }
+
+    fun showInfo(infoMessage: String) {
+        _uiState.update {
+            it.copy(
+                message = infoMessage,
+                isErrorMessage = false
             )
         }
     }

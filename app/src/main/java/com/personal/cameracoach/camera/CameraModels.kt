@@ -3,6 +3,8 @@ package com.personal.cameracoach.camera
 import android.net.Uri
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
+import com.personal.cameracoach.coach.CoachMode
+import com.personal.cameracoach.coach.CoachTip
 
 enum class FlashOption(val imageCaptureMode: Int, val label: String) {
     OFF(ImageCapture.FLASH_MODE_OFF, "Off"),
@@ -28,6 +30,11 @@ data class CameraUiState(
     val hasFlashUnit: Boolean = false,
     val showGrid: Boolean = true,
     val showLevel: Boolean = true,
+    val coachMode: CoachMode = CoachMode.PORTRAIT,
+    val coachEnabled: Boolean = true,
+    val activeTip: CoachTip? = null,
+    val autoShutterEnabled: Boolean = false,
+    val autoShutterProgress: Float = 0f,
     val exposureIndex: Int = 0,
     val exposureMinIndex: Int = 0,
     val exposureMaxIndex: Int = 0,

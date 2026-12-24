@@ -28,6 +28,8 @@ data class LevelState(
     val flatLayTiltDeg: Float = 0f,
     /** True when within [LevelCalculator.LEVEL_TOLERANCE_DEG] degrees of level. */
     val isLevel: Boolean = true,
+    /** Rolling hand-shake magnitude (m/s^2) derived from sensor deltas. */
+    val motionMagnitude: Float = 0f,
     /** True once a valid gravity/accelerometer reading has been processed. */
     val hasReading: Boolean = false
 )

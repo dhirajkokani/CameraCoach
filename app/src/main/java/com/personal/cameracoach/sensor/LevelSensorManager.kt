@@ -28,6 +28,10 @@ class LevelSensorManager(context: Context) : SensorEventListener {
     private var smoothedX = 0f
     private var smoothedY = 0f
     private var smoothedZ = 0f
+    private var prevRawX = 0f
+    private var prevRawY = 0f
+    private var prevRawZ = 0f
+    private var motionMagnitude = 0f
     private var initialized = false
     private var registered = false
 
@@ -47,16 +51,35 @@ class LevelSensorManager(context: Context) : SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        val rawX = event.values[0]
+        val rawY = event.values[1]
+        val rawZ = event.values[2]
+
         val alpha = if (event.sensor.type == Sensor.TYPE_GRAVITY) 0.35f else 0.18f
         if (!initialized) {
-            smoothedX = event.values[0]
-            smoothedY = event.values[1]
-            smoothedZ = event.values[2]
+            smoothedX = rawX
+            smoothedY = rawY
+            smoothedZ = rawZ
+            prevRawX = rawX
+            prevRawY = rawY
+            prevRawZ = rawZ
+            motionMagnitude = 0f
             initialized = true
         } else {
-            smoothedX += alpha * (event.values[0] - smoothedX)
-            smoothedY += alpha * (event.values[1] - smoothedY)
-            smoothedZ += alpha * (event.values[2] - smoothedZ)
+            val dx = rawX - prevRawX
+            val dy = rawY - prevRawY
+            val dz = rawZ - prevRawZ
+            val delta = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            // Fast rise / gentle decay captures real shake without sticky lag.
+            val motionAlpha = if (delta > motionMagnitude) 0.45f else 0.16f
+            motionMagnitude += motionAlpha * (delta - motionMagnitude)
+            prevRawX = rawX
+            prevRawY = rawY
+            prevRawZ = rawZ
+
+            smoothedX += alpha * (rawX - smoothedX)
+            smoothedY += alpha * (rawY - smoothedY)
+            smoothedZ += alpha * (rawZ - smoothedZ)
         }
 
         val currentMode = _levelState.value.mode
@@ -65,7 +88,7 @@ class LevelSensorManager(context: Context) : SensorEventListener {
             ay = smoothedY,
             az = smoothedZ,
             previousMode = currentMode
-        )
+        ).copy(motionMagnitude = motionMagnitude)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {

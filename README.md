@@ -10,6 +10,6 @@ Personal, 100% offline Android camera coaching app for Samsung Galaxy A07 5G (`a
 - No analytics, telemetry, or cloud APIs.
 
 ## Milestones
-- **Milestone 1 — Camera** (current): Full-screen CameraX preview, full-resolution JPEG capture via `MediaStore`, front/back switch, flash, tap-to-focus, exposure slider, rule-of-thirds grid, stock camera shortcut, and horizon / automatic >60° flat-lay bubble level (green within 1.5°).
-- **Milestone 2 — Live Coach** (next): Offline MediaPipe face/pose landmarker coaching with prioritized single-tip overlay, steady/light checks, and optional auto-shutter.
-- **Milestone 3 — Shot Ideas** (planned): Offline EmbeddingGemma 2 Text-Vision 440M shot recipe matching and "My Style" reference framing guides.
+- **Milestone 1 — Camera** (done): Full-screen CameraX preview, full-resolution JPEG capture via `MediaStore`, front/back switch, flash, tap-to-focus, exposure slider, rule-of-thirds grid, stock camera shortcut, and horizon / automatic >60° flat-lay bubble level (green within 1.5°).
+- **Milestone 2 — Live Coach** (current): Offline MediaPipe Face/Pose landmarker coaching (`face_landmarker.task`, `pose_landmarker_lite.task` bundled in assets), 5–8 fps `STRATEGY_KEEP_ONLY_LATEST` analysis, `Portrait` / `Full body` / `Food` / `Scenery` modes, prioritized single-tip overlay with ~1 s stabilization, move/tilt front/back direction checks, green `Ready` state, and optional auto-shutter (off by default).
+- **Milestone 3 — Shot Ideas** (next): Offline EmbeddingGemma 2 Text-Vision 440M shot recipe matching and "My Style" reference framing guides.

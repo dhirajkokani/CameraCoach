@@ -2,11 +2,13 @@ package com.personal.cameracoach.camera
 
 import android.content.Context
 import android.net.Uri
+import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -16,6 +18,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 data class CameraCapabilities(
@@ -34,11 +38,13 @@ class CameraController(private val context: Context) {
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
     private var previewView: PreviewView? = null
     private var lastBoundLens: Int = CameraSelector.LENS_FACING_BACK
     private var targetRotation: Int = Surface.ROTATION_0
 
     private val mainExecutor = ContextCompat.getMainExecutor(context)
+    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -52,6 +58,7 @@ class CameraController(private val context: Context) {
             if (rotation != targetRotation) {
                 targetRotation = rotation
                 imageCapture?.targetRotation = rotation
+                imageAnalysis?.targetRotation = rotation
             }
         }
     }
@@ -71,6 +78,7 @@ class CameraController(private val context: Context) {
         previewView: PreviewView,
         lensFacing: Int,
         flashOption: FlashOption,
+        analyzer: ImageAnalysis.Analyzer? = null,
         onCapabilitiesReady: (CameraCapabilities) -> Unit,
         onError: (Throwable) -> Unit
     ) {
@@ -88,28 +96,57 @@ class CameraController(private val context: Context) {
                     .also { it.surfaceProvider = previewView.surfaceProvider }
 
                 // Request highest available capture resolution for full-resolution JPEGs.
-                val resolutionSelector = ResolutionSelector.Builder()
+                val captureResolutionSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                     .build()
 
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .setResolutionSelector(resolutionSelector)
+                    .setResolutionSelector(captureResolutionSelector)
                     .setTargetRotation(targetRotation)
                     .setFlashMode(flashOption.imageCaptureMode)
                     .build()
 
+                val analysis = analyzer?.let { frameAnalyzer ->
+                    val analysisResolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(480, 640),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            )
+                        )
+                        .build()
+                    ImageAnalysis.Builder()
+                        .setResolutionSelector(analysisResolutionSelector)
+                        .setTargetRotation(targetRotation)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .build()
+                        .also { it.setAnalyzer(analysisExecutor, frameAnalyzer) }
+                }
+
                 val selector = resolveSelector(provider, lensFacing)
 
                 provider.unbindAll()
-                val boundCamera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    selector,
-                    preview,
-                    capture
-                )
+                val boundCamera = if (analysis != null) {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        selector,
+                        preview,
+                        capture,
+                        analysis
+                    )
+                } else {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        selector,
+                        preview,
+                        capture
+                    )
+                }
                 camera = boundCamera
                 imageCapture = capture
+                imageAnalysis = analysis
 
                 val exposureState = boundCamera.cameraInfo.exposureState
                 val range = exposureState.exposureCompensationRange
@@ -212,8 +249,15 @@ class CameraController(private val context: Context) {
     }
 
     fun unbind() {
+        imageAnalysis?.clearAnalyzer()
         cameraProvider?.unbindAll()
         camera = null
         imageCapture = null
+        imageAnalysis = null
+    }
+
+    fun release() {
+        unbind()
+        analysisExecutor.shutdown()
     }
 }

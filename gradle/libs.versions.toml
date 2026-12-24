@@ -7,6 +7,7 @@ lifecycle = "2.10.0"
 composeBom = "2026.06.01"
 camerax = "1.6.2"
 coroutines = "1.10.2"
+mediapipeTasksVision = "1.2.3"
 junit = "4.13.2"
 
 [libraries]
@@ -30,6 +31,7 @@ androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycl
 androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
 
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipeTasksVision" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

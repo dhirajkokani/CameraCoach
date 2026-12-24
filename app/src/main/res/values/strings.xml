@@ -9,6 +9,7 @@
     <string name="cd_flash">Flash mode</string>
     <string name="cd_grid">Rule of thirds grid</string>
     <string name="cd_level">Level indicator</string>
+    <string name="cd_auto_shutter">Auto shutter</string>
     <string name="cd_stock_camera">Open stock camera</string>
     <string name="cd_last_photo">View last photo</string>
     <string name="cd_exposure_reset">Reset exposure to 0 EV</string>
@@ -16,4 +17,6 @@
     <string name="error_camera_init">Could not start camera</string>
     <string name="error_capture_failed">Could not save photo</string>
     <string name="photo_saved">Saved to Gallery</string>
+    <string name="auto_shutter_on">Auto-shutter ON</string>
+    <string name="auto_shutter_off">Auto-shutter OFF</string>
 </resources>

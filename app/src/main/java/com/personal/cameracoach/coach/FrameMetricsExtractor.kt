@@ -4,10 +4,13 @@ import android.graphics.Bitmap
 import kotlin.math.abs
 
 /**
- * Computes fast, offline lighting and edge-contrast saliency metrics from an upright bitmap.
- * Downsamples to a small grid (max 48x36) so analysis runs in under 1 ms per frame on CPU.
+ * Computes fast, offline lighting and edge-contrast saliency metrics from a tiny 32×24 luminance
+ * grid sampled once before MediaPipe runs, avoiding extra Bitmap copies and never touching a
+ * Bitmap after [com.google.mediapipe.framework.image.MPImage.close] may recycle it.
  */
 object FrameMetricsExtractor {
+    const val GRID_W = 32
+    const val GRID_H = 24
 
     data class SubjectBox(
         val minX: Float,
@@ -16,15 +19,37 @@ object FrameMetricsExtractor {
         val maxY: Float
     )
 
-    fun extractLighting(
-        bitmap: Bitmap,
-        subjectBox: SubjectBox? = null
-    ): LightingMetrics {
-        val gridW = 32
-        val gridH = 24
+    data class LumaGrid(
+        val width: Int,
+        val height: Int,
+        val values: FloatArray
+    )
+
+    fun sampleLumaGrid(bitmap: Bitmap): LumaGrid {
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= 0 || h <= 0) return LightingMetrics()
+        if (w <= 0 || h <= 0) {
+            return LumaGrid(0, 0, FloatArray(0))
+        }
+        val values = FloatArray(GRID_W * GRID_H)
+        for (gy in 0 until GRID_H) {
+            val py = (((gy + 0.5f) / GRID_H) * (h - 1)).toInt().coerceIn(0, h - 1)
+            val rowOffset = gy * GRID_W
+            for (gx in 0 until GRID_W) {
+                val px = (((gx + 0.5f) / GRID_W) * (w - 1)).toInt().coerceIn(0, w - 1)
+                values[rowOffset + gx] = pixelLuminance(bitmap.getPixel(px, py))
+            }
+        }
+        return LumaGrid(GRID_W, GRID_H, values)
+    }
+
+    fun extractLighting(
+        grid: LumaGrid,
+        subjectBox: SubjectBox? = null
+    ): LightingMetrics {
+        if (grid.width <= 0 || grid.height <= 0 || grid.values.size < grid.width * grid.height) {
+            return LightingMetrics()
+        }
 
         val box = subjectBox ?: SubjectBox(0.30f, 0.70f, 0.28f, 0.72f)
         var totalSum = 0.0
@@ -35,13 +60,12 @@ object FrameMetricsExtractor {
         var bgCount = 0
         var clippedCount = 0
 
-        for (gy in 0 until gridH) {
-            val ny = (gy + 0.5f) / gridH
-            val py = (ny * (h - 1)).toInt().coerceIn(0, h - 1)
-            for (gx in 0 until gridW) {
-                val nx = (gx + 0.5f) / gridW
-                val px = (nx * (w - 1)).toInt().coerceIn(0, w - 1)
-                val lum = pixelLuminance(bitmap.getPixel(px, py))
+        for (gy in 0 until grid.height) {
+            val ny = (gy + 0.5f) / grid.height
+            val rowOffset = gy * grid.width
+            for (gx in 0 until grid.width) {
+                val nx = (gx + 0.5f) / grid.width
+                val lum = grid.values[rowOffset + gx]
 
                 totalSum += lum
                 totalCount++
@@ -71,21 +95,14 @@ object FrameMetricsExtractor {
         )
     }
 
-    fun extractSaliency(bitmap: Bitmap): SaliencyMetrics {
-        val gridW = 32
-        val gridH = 24
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w < 4 || h < 4) return SaliencyMetrics()
-
-        val luma = Array(gridH) { FloatArray(gridW) }
-        for (gy in 0 until gridH) {
-            val py = (((gy + 0.5f) / gridH) * (h - 1)).toInt().coerceIn(0, h - 1)
-            for (gx in 0 until gridW) {
-                val px = (((gx + 0.5f) / gridW) * (w - 1)).toInt().coerceIn(0, w - 1)
-                luma[gy][gx] = pixelLuminance(bitmap.getPixel(px, py))
-            }
+    fun extractSaliency(grid: LumaGrid): SaliencyMetrics {
+        if (grid.width < 4 || grid.height < 4 || grid.values.size < grid.width * grid.height) {
+            return SaliencyMetrics()
         }
+
+        val gridW = grid.width
+        val gridH = grid.height
+        val luma = grid.values
 
         var weightedX = 0.0
         var weightedY = 0.0
@@ -98,10 +115,9 @@ object FrameMetricsExtractor {
             var rowHorizEdge = 0f
             for (gx in 1 until gridW - 1) {
                 val nx = (gx + 0.5f) / gridW
-                val gxDiff = abs(luma[gy][gx + 1] - luma[gy][gx - 1])
-                val gyDiff = abs(luma[gy + 1][gx] - luma[gy - 1][gx])
+                val gxDiff = abs(luma[gy * gridW + (gx + 1)] - luma[gy * gridW + (gx - 1)])
+                val gyDiff = abs(luma[(gy + 1) * gridW + gx] - luma[(gy - 1) * gridW + gx])
                 val energy = gxDiff + gyDiff
-                // Light center emphasis ignores stray frame-edge noise.
                 if (energy > 0.06f) {
                     weightedX += nx * energy
                     weightedY += ny * energy
@@ -109,7 +125,6 @@ object FrameMetricsExtractor {
                 }
                 rowHorizEdge += gyDiff
             }
-            // Ignore extreme top/bottom edge rows when estimating a scenery horizon band.
             if (gy in 3 until gridH - 3) {
                 val rowAvg = rowHorizEdge / (gridW - 2)
                 if (rowAvg > bestRowEnergy) {

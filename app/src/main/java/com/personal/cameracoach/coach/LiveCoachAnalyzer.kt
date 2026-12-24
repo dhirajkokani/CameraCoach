@@ -66,6 +66,8 @@ class LiveCoachAnalyzer(
             val uprightBitmap = imageProxyToUprightBitmap(imageProxy) ?: return
 
             try {
+                // Sample luminance BEFORE MediaPipe runs because MPImage.close() may recycle uprightBitmap.
+                val lumaGrid = FrameMetricsExtractor.sampleLumaGrid(uprightBitmap)
                 var faceMetrics: FaceMetrics? = null
                 var poseMetrics: PoseMetrics? = null
                 var subjectBox: FrameMetricsExtractor.SubjectBox? = null
@@ -92,9 +94,9 @@ class LiveCoachAnalyzer(
                     }
                 }
 
-                val lighting = FrameMetricsExtractor.extractLighting(uprightBitmap, subjectBox)
+                val lighting = FrameMetricsExtractor.extractLighting(lumaGrid, subjectBox)
                 val saliency = if (!mode.usesFaceModel && !mode.usesPoseModel) {
-                    FrameMetricsExtractor.extractSaliency(uprightBitmap)
+                    FrameMetricsExtractor.extractSaliency(lumaGrid)
                 } else {
                     SaliencyMetrics()
                 }

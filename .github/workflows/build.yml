@@ -1,0 +1,109 @@
+name: Build CameraCoach APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Prepare release signing keystore (if secrets are configured)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/cameracoach.jks"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/cameracoach.jks" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Release signing enabled via repository secrets."
+          else
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets not configured yet; falling back cleanly to debug signing."
+          fi
+
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Locate APK and verify zero network permissions
+        id: apk
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected APK not found at $APK_SRC"
+            exit 1
+          fi
+          cp "$APK_SRC" CameraCoach.apk
+
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
+          echo "Using aapt2: $AAPT2"
+          PERMS=$("$AAPT2" dump permissions CameraCoach.apk)
+          echo "=== APK Permissions ==="
+          echo "$PERMS"
+          echo "======================="
+
+          if echo "$PERMS" | grep -qE 'android\.permission\.(INTERNET|ACCESS_NETWORK_STATE)'; then
+            echo "::error::Privacy check failed: APK contains INTERNET or ACCESS_NETWORK_STATE permission!"
+            exit 1
+          fi
+          echo "Privacy check passed: zero network permissions found."
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CameraCoach-apk
+          path: CameraCoach.apk
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/cameracoach.jks"
+
+      - name: Publish rolling latest pre-release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          SIGNING_MODE="${{ steps.signing.outputs.mode }}"
+          NOTES="Automated CameraCoach build from commit \`${GITHUB_SHA::7}\`.\n\n- Signing: \`${SIGNING_MODE}\`\n- Architecture: \`arm64-v8a\` only\n- Privacy: Verified zero \`INTERNET\` / \`ACCESS_NETWORK_STATE\` permissions via \`aapt2 dump permissions\`.\n\nTap **CameraCoach.apk** below to download and install directly on your phone."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" CameraCoach.apk --clobber
+            gh release edit "$TAG" \
+              --title "CameraCoach Latest" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" CameraCoach.apk \
+              --title "CameraCoach Latest" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          fi

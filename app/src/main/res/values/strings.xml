@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">CameraCoach</string>
+    <string name="permission_title">Camera Access Needed</string>
+    <string name="permission_body">CameraCoach works 100% offline on your device. It needs camera access to show the preview and save photos to your gallery.</string>
+    <string name="permission_grant">Allow Camera</string>
+    <string name="permission_settings">Open Settings</string>
+    <string name="cd_shutter">Take photo</string>
+    <string name="cd_switch_camera">Switch camera</string>
+    <string name="cd_flash">Flash mode</string>
+    <string name="cd_grid">Rule of thirds grid</string>
+    <string name="cd_level">Level indicator</string>
+    <string name="cd_stock_camera">Open stock camera</string>
+    <string name="cd_last_photo">View last photo</string>
+    <string name="cd_exposure_reset">Reset exposure to 0 EV</string>
+    <string name="error_no_stock_camera">No stock camera app found</string>
+    <string name="error_camera_init">Could not start camera</string>
+    <string name="error_capture_failed">Could not save photo</string>
+    <string name="photo_saved">Saved to Gallery</string>
+</resources>

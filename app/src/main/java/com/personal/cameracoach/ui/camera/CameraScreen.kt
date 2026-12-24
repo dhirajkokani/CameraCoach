@@ -1,0 +1,764 @@
+package com.personal.cameracoach.ui.camera
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Exposure
+import androidx.compose.material.icons.outlined.FlashAuto
+import androidx.compose.material.icons.outlined.FlashOff
+import androidx.compose.material.icons.outlined.FlashOn
+import androidx.compose.material.icons.outlined.FlipCameraAndroid
+import androidx.compose.material.icons.outlined.GridOff
+import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.ScreenRotationAlt
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.personal.cameracoach.R
+import com.personal.cameracoach.camera.CameraController
+import com.personal.cameracoach.camera.CameraUiState
+import com.personal.cameracoach.camera.CameraViewModel
+import com.personal.cameracoach.camera.FlashOption
+import com.personal.cameracoach.sensor.LevelSensorManager
+import com.personal.cameracoach.ui.theme.CameraAmber
+import com.personal.cameracoach.ui.theme.CameraEmerald
+import com.personal.cameracoach.ui.theme.CameraSurface
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.roundToInt
+
+@Composable
+fun CameraScreen(
+    viewModel: CameraViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val view = LocalView.current
+    val uiState by viewModel.uiState.collectAsState()
+
+    val requiredPermissions = remember {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            arrayOf(Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            arrayOf(Manifest.permission.CAMERA)
+        }
+    }
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var permissionRequested by remember { mutableStateOf(false) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        permissionRequested = true
+        hasCameraPermission = grants[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            permissionLauncher.launch(requiredPermissions)
+        }
+    }
+
+    // Re-check permission if the user returns from system app settings.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Auto-dismiss transient toast/snackbar messages.
+    LaunchedEffect(uiState.message) {
+        if (uiState.message != null) {
+            delay(if (uiState.isErrorMessage) 3000L else 1600L)
+            viewModel.clearMessage()
+        }
+    }
+
+    if (!hasCameraPermission) {
+        CameraPermissionScreen(
+            showSettingsButton = permissionRequested,
+            onRequestPermission = { permissionLauncher.launch(requiredPermissions) },
+            onOpenSettings = {
+                val intent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)
+                )
+                context.startActivity(intent)
+            }
+        )
+        return
+    }
+
+    val cameraController = remember(context) { CameraController(context) }
+    val levelSensorManager = remember(context) { LevelSensorManager(context) }
+    val levelState by levelSensorManager.levelState.collectAsState()
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    var cameraSwitchRotation by remember { mutableStateOf(0f) }
+    val switchIconAngle by animateFloatAsState(
+        targetValue = cameraSwitchRotation,
+        label = "switchCameraAngle"
+    )
+
+    // Lifecycle-aware sensor & orientation tracking.
+    DisposableEffect(lifecycleOwner, levelSensorManager, cameraController) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    levelSensorManager.start()
+                    cameraController.startOrientationTracking()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    levelSensorManager.stop()
+                    cameraController.stopOrientationTracking()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            levelSensorManager.start()
+            cameraController.startOrientationTracking()
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            levelSensorManager.stop()
+            cameraController.stopOrientationTracking()
+            cameraController.unbind()
+        }
+    }
+
+    // Rebind CameraX whenever the active lens changes.
+    val initErrorText = stringResource(R.string.error_camera_init)
+    LaunchedEffect(uiState.lensFacing, lifecycleOwner, previewView) {
+        cameraController.bind(
+            lifecycleOwner = lifecycleOwner,
+            previewView = previewView,
+            lensFacing = uiState.lensFacing,
+            flashOption = uiState.flashOption,
+            onCapabilitiesReady = { capabilities ->
+                viewModel.onCapabilitiesReady(capabilities)
+            },
+            onError = { error ->
+                viewModel.showError(error.localizedMessage?.let { "$initErrorText: $it" } ?: initErrorText)
+            }
+        )
+    }
+
+    val lastThumbnail = rememberLastPhotoThumbnail(context, uiState.lastCapturedUri)
+    val savedText = stringResource(R.string.photo_saved)
+    val captureErrorText = stringResource(R.string.error_capture_failed)
+    val noStockCameraText = stringResource(R.string.error_no_stock_camera)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        // Full-screen CameraX preview with tap-to-focus gesture.
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(cameraController) {
+                    detectTapGestures { offset ->
+                        cameraController.focusAt(offset.x, offset.y)
+                        viewModel.onTapToFocus(offset.x, offset.y)
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                }
+        )
+
+        // Rule-of-thirds overlay
+        if (uiState.showGrid) {
+            RuleOfThirdsGrid()
+        }
+
+        // Horizon / Flat-lay level indicator
+        if (uiState.showLevel) {
+            LevelIndicator(levelState = levelState)
+        }
+
+        // Focus ring overlay
+        FocusReticleOverlay(focusIndicator = uiState.focusIndicator)
+
+        // Brief shutter flash feedback
+        ShutterFlashOverlay(flashTick = uiState.shutterFlashTick)
+
+        // Top controls bar
+        TopControlBar(
+            uiState = uiState,
+            hasLevelSensor = levelSensorManager.isSensorAvailable,
+            onToggleFlash = {
+                val next = viewModel.toggleFlash()
+                cameraController.setFlashOption(next)
+            },
+            onToggleGrid = { viewModel.toggleGrid() },
+            onToggleLevel = { viewModel.toggleLevel() },
+            onOpenStockCamera = {
+                if (!openStockCamera(context)) {
+                    viewModel.showError(noStockCameraText)
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        )
+
+        // Bottom controls column (status pill + exposure slider + shutter row)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            AnimatedVisibility(
+                visible = uiState.message != null,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                uiState.message?.let { message ->
+                    Surface(
+                        color = if (uiState.isErrorMessage) {
+                            Color(0xDD991B1B)
+                        } else {
+                            Color(0xCC0F172A)
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    ) {
+                        Text(
+                            text = message,
+                            color = if (uiState.isErrorMessage) Color.White else CameraEmerald,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            if (uiState.supportsExposureCompensation) {
+                ExposureSliderBar(
+                    uiState = uiState,
+                    onExposureChange = { index ->
+                        viewModel.setExposureIndex(index)
+                        cameraController.setExposureIndex(index)
+                    },
+                    onReset = {
+                        viewModel.resetExposure()
+                        cameraController.setExposureIndex(0)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            BottomCaptureBar(
+                isCapturing = uiState.isCapturing,
+                lastCapturedUri = uiState.lastCapturedUri,
+                lastThumbnail = lastThumbnail,
+                switchIconAngle = switchIconAngle,
+                onOpenLastPhoto = { uri -> openInGallery(context, uri) },
+                onShutterClick = {
+                    if (uiState.isCapturing) return@BottomCaptureBar
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    viewModel.onCaptureStarted()
+                    cameraController.capturePhoto(
+                        onSaved = { uri -> viewModel.onPhotoSaved(uri, savedText) },
+                        onError = { err ->
+                            viewModel.onCaptureError(
+                                err.localizedMessage?.let { "$captureErrorText: $it" } ?: captureErrorText
+                            )
+                        }
+                    )
+                },
+                onSwitchCamera = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    cameraSwitchRotation += 180f
+                    viewModel.switchCamera()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopControlBar(
+    uiState: CameraUiState,
+    hasLevelSensor: Boolean,
+    onToggleFlash: () -> Unit,
+    onToggleGrid: () -> Unit,
+    onToggleLevel: () -> Unit,
+    onOpenStockCamera: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = CameraSurface,
+        shape = RoundedCornerShape(999.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            val flashIcon = when (uiState.flashOption) {
+                FlashOption.OFF -> Icons.Outlined.FlashOff
+                FlashOption.ON -> Icons.Outlined.FlashOn
+                FlashOption.AUTO -> Icons.Outlined.FlashAuto
+            }
+            val flashTint = when {
+                !uiState.hasFlashUnit -> Color.White.copy(alpha = 0.30f)
+                uiState.flashOption == FlashOption.OFF -> Color.White
+                else -> CameraAmber
+            }
+            ControlIconButton(
+                icon = flashIcon,
+                contentDescription = "${stringResource(R.string.cd_flash)}: ${uiState.flashOption.label}",
+                tint = flashTint,
+                enabled = uiState.hasFlashUnit,
+                onClick = onToggleFlash
+            )
+
+            ControlIconButton(
+                icon = if (uiState.showGrid) Icons.Outlined.GridOn else Icons.Outlined.GridOff,
+                contentDescription = stringResource(R.string.cd_grid),
+                tint = if (uiState.showGrid) CameraEmerald else Color.White.copy(alpha = 0.78f),
+                onClick = onToggleGrid
+            )
+
+            if (hasLevelSensor) {
+                ControlIconButton(
+                    icon = Icons.Outlined.ScreenRotationAlt,
+                    contentDescription = stringResource(R.string.cd_level),
+                    tint = if (uiState.showLevel) CameraEmerald else Color.White.copy(alpha = 0.78f),
+                    onClick = onToggleLevel
+                )
+            }
+
+            Spacer(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(20.dp)
+                    .background(Color.White.copy(alpha = 0.2f))
+            )
+
+            ControlIconButton(
+                icon = Icons.Outlined.CameraAlt,
+                contentDescription = stringResource(R.string.cd_stock_camera),
+                tint = Color.White,
+                onClick = onOpenStockCamera
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControlIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(44.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
+private fun ExposureSliderBar(
+    uiState: CameraUiState,
+    onExposureChange: (Int) -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = CameraSurface,
+        shape = RoundedCornerShape(999.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Exposure,
+                contentDescription = null,
+                tint = if (uiState.exposureIndex == 0) Color.White.copy(alpha = 0.75f) else CameraAmber,
+                modifier = Modifier.size(18.dp)
+            )
+            Slider(
+                value = uiState.exposureIndex.toFloat(),
+                onValueChange = { onExposureChange(it.roundToInt()) },
+                valueRange = uiState.exposureMinIndex.toFloat()..uiState.exposureMaxIndex.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = if (uiState.exposureIndex == 0) Color.White else CameraAmber,
+                    activeTrackColor = CameraAmber,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 10.dp)
+            )
+            val evLabel = String.format(Locale.US, "%+.1f", uiState.exposureEv)
+            Text(
+                text = if (uiState.exposureIndex == 0) "0.0" else evLabel,
+                color = if (uiState.exposureIndex == 0) Color.White.copy(alpha = 0.85f) else CameraAmber,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onReset)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomCaptureBar(
+    isCapturing: Boolean,
+    lastCapturedUri: Uri?,
+    lastThumbnail: Bitmap?,
+    switchIconAngle: Float,
+    onOpenLastPhoto: (Uri) -> Unit,
+    onShutterClick: () -> Unit,
+    onSwitchCamera: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Last photo thumbnail button
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(CircleShape)
+                .background(CameraSurface)
+                .border(1.5.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                .clickable(enabled = lastCapturedUri != null) {
+                    lastCapturedUri?.let(onOpenLastPhoto)
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (lastThumbnail != null) {
+                Image(
+                    bitmap = lastThumbnail.asImageBitmap(),
+                    contentDescription = stringResource(R.string.cd_last_photo),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.PhotoLibrary,
+                    contentDescription = stringResource(R.string.cd_last_photo),
+                    tint = Color.White.copy(alpha = 0.45f),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        // Tactile Shutter button
+        val interactionSource = remember { MutableInteractionSource() }
+        val isPressed by interactionSource.collectIsPressedAsState()
+        val buttonScale by animateFloatAsState(
+            targetValue = if (isPressed) 0.90f else 1.0f,
+            label = "shutterScale"
+        )
+
+        Box(
+            modifier = Modifier
+                .size(78.dp)
+                .scale(buttonScale)
+                .border(4.dp, Color.White, CircleShape)
+                .padding(6.dp)
+                .clip(CircleShape)
+                .background(if (isCapturing) Color.White.copy(alpha = 0.65f) else Color.White)
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    enabled = !isCapturing,
+                    onClick = onShutterClick
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (isCapturing) {
+                CircularProgressIndicator(
+                    color = Color.Black,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+
+        // Front/Back camera switch button
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(CircleShape)
+                .background(CameraSurface)
+                .border(1.5.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                .clickable(onClick = onSwitchCamera),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.FlipCameraAndroid,
+                contentDescription = stringResource(R.string.cd_switch_camera),
+                tint = Color.White,
+                modifier = Modifier
+                    .size(24.dp)
+                    .rotate(switchIconAngle)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraPermissionScreen(
+    showSettingsButton: Boolean,
+    onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    Surface(
+        color = Color.Black,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.CameraAlt,
+                contentDescription = null,
+                tint = CameraEmerald,
+                modifier = Modifier.size(56.dp)
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = stringResource(R.string.permission_title),
+                style = MaterialTheme.typography.headlineSmall,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = stringResource(R.string.permission_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.78f),
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(28.dp))
+            Button(
+                onClick = if (showSettingsButton) onOpenSettings else onRequestPermission,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CameraEmerald,
+                    contentColor = Color(0xFF052E16)
+                ),
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = stringResource(
+                        if (showSettingsButton) R.string.permission_settings else R.string.permission_grant
+                    ),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberLastPhotoThumbnail(context: Context, uri: Uri?): Bitmap? {
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri) {
+        bitmap = if (uri == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching { decodeThumbnail(context, uri, targetSizePx = 160) }.getOrNull()
+            }
+        }
+    }
+    return bitmap
+}
+
+private fun decodeThumbnail(context: Context, uri: Uri, targetSizePx: Int): Bitmap? {
+    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, boundsOpts)
+    } ?: return null
+
+    var sampleSize = 1
+    while (boundsOpts.outWidth / sampleSize > targetSizePx * 2 &&
+        boundsOpts.outHeight / sampleSize > targetSizePx * 2
+    ) {
+        sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOpts)
+    }
+}
+
+private fun openStockCamera(context: Context): Boolean {
+    val stillIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (stillIntent.resolveActivity(context.packageManager) != null) {
+        return try {
+            context.startActivity(stillIntent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
+    }
+
+    val fallbackIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return try {
+        context.startActivity(fallbackIntent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    }
+}
+
+private fun openInGallery(context: Context, uri: Uri) {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "image/jpeg")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        // Ignore if no viewer app exists
+    }
+}

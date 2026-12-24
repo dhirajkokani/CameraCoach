@@ -8,6 +8,7 @@ composeBom = "2026.06.01"
 camerax = "1.6.2"
 coroutines = "1.10.2"
 mediapipeTasksVision = "1.2.3"
+litertlmAndroid = "0.18.1"
 junit = "4.13.2"
 
 [libraries]
@@ -33,6 +34,7 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipeTasksVision" }
 mediapipe-tasks-retrieval = { group = "com.google.mediapipe", name = "tasks-retrieval", version.ref = "mediapipeTasksVision" }
+litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlmAndroid" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

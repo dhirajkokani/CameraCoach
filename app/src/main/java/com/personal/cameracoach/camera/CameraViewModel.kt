@@ -153,16 +153,23 @@ class CameraViewModel : ViewModel() {
         val stabilized = tipStabilizer.update(
             candidate = candidate,
             nowMs = SystemClock.elapsedRealtime(),
-            autoShutterEnabled = snapshot.autoShutterEnabled && !snapshot.isCapturing
+            autoShutterEnabled = false // Unified AutoCaptureGate handles instant auto-capture across all modes.
         )
 
         _uiState.update {
             it.copy(
-                activeTip = stabilized.tip,
-                autoShutterProgress = stabilized.autoShutterProgress
+                activeTip = stabilized.tip
             )
         }
-        return stabilized.triggerAutoShutter
+        return false
+    }
+
+    fun updateAutoShutterProgress(progress: Float) {
+        val clamped = progress.coerceIn(0f, 1f)
+        _uiState.update { current ->
+            if (current.autoShutterProgress == clamped) current
+            else current.copy(autoShutterProgress = clamped)
+        }
     }
 
     fun toggleGrid() {

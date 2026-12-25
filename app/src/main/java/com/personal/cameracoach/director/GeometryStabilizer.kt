@@ -8,10 +8,16 @@ import kotlin.math.abs
  * glide calmly instead of flickering or jumping on minor line-detector noise.
  */
 class GeometryStabilizer(
-    private val emaAlpha: Float = 0.24f,
-    private val deadzone: Float = 0.012f,
-    private val holdDurationMs: Long = 550L
+    private val emaAlpha: Float = 0.16f,
+    private val deadzone: Float = 0.022f,
+    private val holdDurationMs: Long = 800L,
+    private val modeHoldDurationMs: Long = 1200L
 ) {
+    private enum class ActiveMode { NONE, PORTAL, KEYSTONE, VP, ORB }
+
+    private var activeMode: ActiveMode = ActiveMode.NONE
+    private var modeSwitchedAtMs: Long = 0L
+
     private var lastPortal: PortalBounds? = null
     private var portalLastSeenMs = 0L
 
@@ -57,7 +63,7 @@ class GeometryStabilizer(
                 raw.keystone
             } else {
                 KeystoneState(
-                    leanDegrees = smooth(prev.leanDegrees, raw.keystone.leanDegrees, dz = 0.35f),
+                    leanDegrees = smooth(prev.leanDegrees, raw.keystone.leanDegrees, dz = 0.45f),
                     isVerticalLocked = raw.keystone.isVerticalLocked,
                     leftRail = smoothSegment(prev.leftRail, raw.keystone.leftRail),
                     rightRail = smoothSegment(prev.rightRail, raw.keystone.rightRail)
@@ -81,7 +87,7 @@ class GeometryStabilizer(
             } else {
                 val dx = abs(raw.vanishingPoint.point.x - prev.point.x)
                 val dy = abs(raw.vanishingPoint.point.y - prev.point.y)
-                val a = if (dx > 0.22f || dy > 0.22f) 0.14f else emaAlpha
+                val a = if (dx > 0.18f || dy > 0.18f) 0.10f else emaAlpha
                 val pt = NormalizedPoint(
                     smooth(prev.point.x, raw.vanishingPoint.point.x, alpha = a),
                     smooth(prev.point.y, raw.vanishingPoint.point.y, alpha = a)
@@ -132,17 +138,48 @@ class GeometryStabilizer(
             null
         }
 
+        // Active mode hysteresis: prevent flipping between Portal / Keystone / VP / Orb every tick.
+        val candidateMode = when {
+            portal != null -> ActiveMode.PORTAL
+            keystone != null -> ActiveMode.KEYSTONE
+            vp != null -> ActiveMode.VP
+            orb != null -> ActiveMode.ORB
+            else -> ActiveMode.NONE
+        }
+        val activeStillPresent = when (activeMode) {
+            ActiveMode.PORTAL -> portal != null
+            ActiveMode.KEYSTONE -> keystone != null
+            ActiveMode.VP -> vp != null
+            ActiveMode.ORB -> orb != null
+            ActiveMode.NONE -> false
+        }
+        val chosenMode = if (
+            activeMode == ActiveMode.NONE ||
+            !activeStillPresent ||
+            nowMs - modeSwitchedAtMs >= modeHoldDurationMs
+        ) {
+            if (candidateMode != activeMode) {
+                activeMode = candidateMode
+                modeSwitchedAtMs = nowMs
+            }
+            candidateMode
+        } else {
+            activeMode
+        }
+
         return SceneGeometryState(
-            portal = portal,
-            keystone = keystone,
-            vanishingPoint = vp,
-            gravityOrb = orb,
+            portal = if (chosenMode == ActiveMode.PORTAL) portal else null,
+            keystone = if (chosenMode == ActiveMode.KEYSTONE) keystone else null,
+            vanishingPoint = if (chosenMode == ActiveMode.VP) vp else null,
+            gravityOrb = if (chosenMode == ActiveMode.ORB) orb else null,
             structuralLines = raw.structuralLines,
             isFallbackCv = raw.isFallbackCv
         )
     }
 
     fun reset() {
+        activeMode = ActiveMode.NONE
+        modeSwitchedAtMs = 0L
         lastPortal = null
         lastKeystone = null
         lastVp = null

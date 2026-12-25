@@ -95,6 +95,9 @@ class LiveCoachAnalyzer(
     private var lastGeometry: SceneGeometryState = SceneGeometryState()
     private var lastLightCompass: LightCompassState = LightCompassState()
     private val geometryStabilizer = GeometryStabilizer()
+    private var lastLockedRawSubject: DetectedSubject? = null
+    private var lastLockedSeenMs: Long = 0L
+    private var lastTargetSide: Int? = null
 
     // Latest raw frame snapshot retained for instant "Coach Me" / Shot Hunter capture.
     private var latestRgbaCopy: ByteArray? = null
@@ -126,6 +129,9 @@ class LiveCoachAnalyzer(
             lastPoseMetrics = null
             lastBlinkLeft = 0f
             lastBlinkRight = 0f
+            lastLockedRawSubject = null
+            lastLockedSeenMs = 0L
+            lastTargetSide = null
             geometryStabilizer.reset()
         }
     }
@@ -345,12 +351,24 @@ class LiveCoachAnalyzer(
                 }
             }
 
-            val activeRawSubject = SubjectFramingSolver.selectActiveSubject(
+            val candidateRawSubject = SubjectFramingSolver.selectStickySubject(
                 subjects = lastRawSubjects,
-                pinnedSubjectId = pinnedSubjectId.get()
+                pinnedSubjectId = pinnedSubjectId.get(),
+                previousSubject = lastLockedRawSubject
             )
-            if (activeRawSubject == null && pinnedSubjectId.get() != null) {
-                pinnedSubjectId.set(null)
+            val activeRawSubject = if (candidateRawSubject != null) {
+                lastLockedRawSubject = candidateRawSubject
+                lastLockedSeenMs = now
+                candidateRawSubject
+            } else if (lastLockedRawSubject != null && now - lastLockedSeenMs <= 700L) {
+                lastLockedRawSubject
+            } else {
+                lastLockedRawSubject = null
+                lastTargetSide = null
+                if (pinnedSubjectId.get() != null) {
+                    pinnedSubjectId.set(null)
+                }
+                null
             }
 
             val subjectBoxForLighting = activeRawSubject?.let {
@@ -429,17 +447,25 @@ class LiveCoachAnalyzer(
                 lastGeometry = geometryStabilizer.update(rawGeometry, now)
             }
 
-            // Build target ghost box & convergence score.
+            // Build target ghost box & convergence score with left/right hysteresis.
             val targetGuide = activeRawSubject?.let {
-                SubjectFramingSolver.computeGuide(
+                val guide = SubjectFramingSolver.computeGuide(
                     subject = it,
                     mode = mode,
                     isLevel = levelState.isLevel,
                     isFrontCamera = front,
                     currentZoomRatio = curZoom,
                     minZoomRatio = minZoom,
-                    maxZoomRatio = maxZoom
+                    maxZoomRatio = maxZoom,
+                    preferredTargetSide = lastTargetSide
                 )
+                val rawTargetCx = if (front) 1f - guide.targetBox.centerX else guide.targetBox.centerX
+                lastTargetSide = when {
+                    rawTargetCx < 0.45f -> -1
+                    rawTargetCx > 0.55f -> 1
+                    else -> 0
+                }
+                guide
             }
 
             val screenSubjects = lastRawSubjects.map { s ->

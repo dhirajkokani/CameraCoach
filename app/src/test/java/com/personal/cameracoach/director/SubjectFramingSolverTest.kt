@@ -76,4 +76,32 @@ class SubjectFramingSolverTest {
         assertTrue("Expected subject to lock", guide.isLocked)
         assertEquals("LOCKED", guide.cueLabel)
     }
+
+    @Test
+    fun stickySelection_prefersPreviousObjectOverSimilarCompetitor() {
+        val prev = DetectedSubject("obj_cup_0", SubjectKind.OBJECT, "Cup", NormalizedRect(0.20f, 0.30f, 0.40f, 0.60f), 0.72f)
+        val sameMovedSlightly = DetectedSubject("obj_cup_1", SubjectKind.OBJECT, "Cup", NormalizedRect(0.22f, 0.31f, 0.42f, 0.61f), 0.70f)
+        val competing = DetectedSubject("obj_book_0", SubjectKind.OBJECT, "Book", NormalizedRect(0.50f, 0.30f, 0.72f, 0.62f), 0.78f)
+        val picked = SubjectFramingSolver.selectStickySubject(listOf(competing, sameMovedSlightly), null, prev)
+        assertNotNull(picked)
+        assertEquals("obj_cup_1", picked!!.id)
+    }
+
+    @Test
+    fun targetSideHysteresis_doesNotFlipAtCenter() {
+        val slightlyRightOfCenter = DetectedSubject(
+            "obj_0", SubjectKind.OBJECT, "Cup", NormalizedRect(0.42f, 0.35f, 0.64f, 0.65f), 0.90f // cx = 0.53
+        )
+        val guide = SubjectFramingSolver.computeGuide(
+            subject = slightlyRightOfCenter,
+            mode = CoachMode.FOOD,
+            isLevel = true,
+            isFrontCamera = false,
+            currentZoomRatio = 1f,
+            minZoomRatio = 1f,
+            maxZoomRatio = 4f,
+            preferredTargetSide = -1 // was on left
+        )
+        assertTrue("Expected target box to stay on left third (<0.45), got ${guide.targetBox.centerX}", guide.targetBox.centerX < 0.45f)
+    }
 }

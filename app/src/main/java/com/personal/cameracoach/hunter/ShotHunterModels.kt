@@ -81,5 +81,7 @@ data class HunterUiState(
     val isScoring: Boolean = false,
     val statusText: String? = null,
     val useMyStyle: Boolean = false,
-    val usedEmbeddingModel: Boolean = false
+    val usedEmbeddingModel: Boolean = false,
+    val canAiRank: Boolean = false,
+    val isAutoCaptureLocked: Boolean = false
 )

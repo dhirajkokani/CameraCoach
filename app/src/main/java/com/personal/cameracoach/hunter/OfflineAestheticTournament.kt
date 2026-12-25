@@ -28,7 +28,7 @@ import kotlin.math.roundToInt
  * or runs low on memory, falls back cleanly to deterministic CV scoring so both hunters always work.
  */
 class OfflineAestheticTournament(
-    context: Context,
+    private val context: Context,
     private val modelManager: EmbeddingModelManager = EmbeddingModelManager(context.applicationContext),
     private val cacheStore: VectorCacheStore = VectorCacheStore(File(context.applicationContext.filesDir, "vector_cache")),
     private val styleStore: StyleGalleryStore = StyleGalleryStore(context.applicationContext)
@@ -36,8 +36,22 @@ class OfflineAestheticTournament(
 
     data class TournamentOutcome(
         val ranked: List<CandidateCrop>,
-        val usedEmbeddingModel: Boolean
+        val usedEmbeddingModel: Boolean,
+        val skippedReason: String? = null
     )
+
+    fun hasImportedModel(): Boolean = modelManager.getImportedModel() != null
+
+    /**
+     * Checks free RAM before ever attempting to load the 440M EmbeddingGemma 2 model so a 4–6 GB
+     * phone never swaps/hangs during `Find Shots`.
+     */
+    fun hasSafeRamForEmbeddingModel(): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return false
+        val info = android.app.ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return !info.lowMemory && info.availMem >= MIN_AVAIL_RAM_BYTES
+    }
 
     fun scoreAndRank(
         baseBitmap: Bitmap,
@@ -46,78 +60,90 @@ class OfflineAestheticTournament(
         saliencyW: Int,
         saliencyH: Int,
         hasPortal: Boolean,
-        useMyStyle: Boolean
+        useMyStyle: Boolean,
+        enableEmbeddingModel: Boolean = false
     ): TournamentOutcome {
         if (candidates.isEmpty()) return TournamentOutcome(emptyList(), false)
 
-        // Step 1: Always compute fast deterministic CV score (0..100).
+        // Step 1: Always compute fast deterministic CV score (0..100) in <50 ms.
         val baseScored = candidates.map { c ->
             val cv = computeDeterministicCropScore(c, saliency, saliencyW, saliencyH, hasPortal)
             c to cv
         }
 
-        // Step 2: Optional EmbeddingGemma 2 contrastive editorial / My Style boost.
-        val modelInfo = modelManager.getImportedModel()
+        // Step 2: Optional EmbeddingGemma 2 boost ONLY when explicitly requested by the user AND RAM is safe.
         var usedModel = false
+        var skippedReason: String? = null
         val embedBoosts = HashMap<String, Float>(candidates.size)
 
-        if (modelInfo != null) {
-            val embedResult = modelManager.withEmbedder { embedder ->
-                val targetVector: FloatArray? = if (useMyStyle) {
-                    val photos = styleStore.listPhotos()
-                    if (photos.isEmpty()) null else {
-                        val cached = cacheStore.loadVectors(VectorCacheStore.STYLE_CACHE_FILE, modelInfo.fingerprint)
-                        val vectors = photos.mapNotNull { p ->
-                            cached[p.id] ?: run {
-                                val bmp = BitmapFactory.decodeFile(p.filePath) ?: return@mapNotNull null
+        if (enableEmbeddingModel) {
+            val modelInfo = modelManager.getImportedModel()
+            when {
+                modelInfo == null -> skippedReason = "Import model in Style to use AI Rank"
+                !hasSafeRamForEmbeddingModel() -> skippedReason = "Low free RAM — kept Fast CV"
+                else -> {
+                    val embedResult = modelManager.withEmbedder { embedder ->
+                        val targetVector: FloatArray? = if (useMyStyle) {
+                            val photos = styleStore.listPhotos()
+                            if (photos.isEmpty()) null else {
+                                val cached = cacheStore.loadVectors(VectorCacheStore.STYLE_CACHE_FILE, modelInfo.fingerprint)
+                                val vectors = photos.mapNotNull { p ->
+                                    cached[p.id] ?: run {
+                                        val bmp = BitmapFactory.decodeFile(p.filePath) ?: return@mapNotNull null
+                                        try {
+                                            modelManager.embedImageVector(embedder, bmp)
+                                        } finally {
+                                            if (!bmp.isRecycled) bmp.recycle()
+                                        }
+                                    }
+                                }
+                                if (vectors.isEmpty()) null else averageNormalized(vectors)
+                            }
+                        } else {
+                            val cached = cacheStore.loadVectors(EDITORIAL_CACHE_FILE, modelInfo.fingerprint)
+                            val posKey = "editorial_pos_v1"
+                            val negKey = "editorial_neg_v1"
+                            val posVec = cached[posKey] ?: averageNormalized(
+                                POSITIVE_PROMPTS.map { modelManager.embedTextVector(embedder, it) }
+                            )
+                            val negVec = cached[negKey] ?: averageNormalized(
+                                NEGATIVE_PROMPTS.map { modelManager.embedTextVector(embedder, it) }
+                            )
+                            val updated = cached.toMutableMap().apply {
+                                put(posKey, posVec)
+                                put(negKey, negVec)
+                            }
+                            cacheStore.saveVectors(EDITORIAL_CACHE_FILE, modelInfo.fingerprint, updated)
+                            val diff = FloatArray(posVec.size) { i -> posVec[i] - negVec[i] }
+                            EmbeddingMath.l2Normalize(diff)
+                        }
+
+                        if (targetVector != null) {
+                            // Cap to top 5 CV candidates so AI ranking finishes promptly.
+                            for ((c, _) in baseScored.sortedByDescending { it.second }.take(5)) {
+                                val cropBmp = sliceCrop(baseBitmap, c.rect) ?: continue
                                 try {
-                                    modelManager.embedImageVector(embedder, bmp)
+                                    val vec = modelManager.embedImageVector(embedder, cropBmp)
+                                    embedBoosts[c.id] = EmbeddingMath.cosineSimilarity(vec, targetVector)
                                 } finally {
-                                    if (!bmp.isRecycled) bmp.recycle()
+                                    if (!cropBmp.isRecycled) cropBmp.recycle()
                                 }
                             }
-                        }
-                        if (vectors.isEmpty()) null else averageNormalized(vectors)
-                    }
-                } else {
-                    val cached = cacheStore.loadVectors(EDITORIAL_CACHE_FILE, modelInfo.fingerprint)
-                    val posKey = "editorial_pos_v1"
-                    val negKey = "editorial_neg_v1"
-                    val posVec = cached[posKey] ?: averageNormalized(
-                        POSITIVE_PROMPTS.map { modelManager.embedTextVector(embedder, it) }
-                    )
-                    val negVec = cached[negKey] ?: averageNormalized(
-                        NEGATIVE_PROMPTS.map { modelManager.embedTextVector(embedder, it) }
-                    )
-                    val updated = cached.toMutableMap().apply {
-                        put(posKey, posVec)
-                        put(negKey, negVec)
-                    }
-                    cacheStore.saveVectors(EDITORIAL_CACHE_FILE, modelInfo.fingerprint, updated)
-                    val diff = FloatArray(posVec.size) { i -> posVec[i] - negVec[i] }
-                    EmbeddingMath.l2Normalize(diff)
-                }
-
-                if (targetVector != null) {
-                    for (c in candidates) {
-                        val cropBmp = sliceCrop(baseBitmap, c.rect) ?: continue
-                        try {
-                            val vec = modelManager.embedImageVector(embedder, cropBmp)
-                            embedBoosts[c.id] = EmbeddingMath.cosineSimilarity(vec, targetVector)
-                        } finally {
-                            if (!cropBmp.isRecycled) cropBmp.recycle()
+                            true
+                        } else {
+                            false
                         }
                     }
-                    true
-                } else {
-                    false
+                    usedModel = embedResult.getOrDefault(false) && embedBoosts.isNotEmpty()
+                    if (!usedModel) {
+                        skippedReason = "AI Rank unavailable — kept Fast CV"
+                    }
                 }
             }
-            usedModel = embedResult.getOrDefault(false) && embedBoosts.isNotEmpty()
         }
 
         val finalRanked = rankDeterministic(baseScored, embedBoosts, usedModel)
-        return TournamentOutcome(finalRanked, usedModel)
+        return TournamentOutcome(finalRanked, usedModel, skippedReason)
     }
 
     private fun sliceCrop(src: Bitmap, rect: NormalizedRect): Bitmap? {
@@ -147,6 +173,7 @@ class OfflineAestheticTournament(
     }
 
     companion object {
+        private const val MIN_AVAIL_RAM_BYTES = 1_500L * 1024L * 1024L // 1.5 GB free RAM required
         private const val EDITORIAL_CACHE_FILE = "editorial_vectors_v1.bin"
         private val POSITIVE_PROMPTS = listOf(
             "minimalist editorial photography clean negative space dramatic directional light",

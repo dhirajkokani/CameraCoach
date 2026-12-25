@@ -24,6 +24,17 @@ object SubjectFramingSolver {
     fun selectActiveSubject(
         subjects: List<DetectedSubject>,
         pinnedSubjectId: String?
+    ): DetectedSubject? = selectStickySubject(subjects, pinnedSubjectId, previousSubject = null)
+
+    /**
+     * Sticky subject lock: strongly favors the previously tracked subject (by IoU or center
+     * proximity) so EfficientDet re-indexing or similar-scoring background objects do not make
+     * brackets teleport across the viewfinder.
+     */
+    fun selectStickySubject(
+        subjects: List<DetectedSubject>,
+        pinnedSubjectId: String?,
+        previousSubject: DetectedSubject?
     ): DetectedSubject? {
         if (subjects.isEmpty()) return null
         if (pinnedSubjectId != null) {
@@ -38,7 +49,18 @@ object SubjectFramingSolver {
             val distFromCenter = hypot(s.box.centerX - 0.5f, s.box.centerY - 0.5f)
             val centrality = (1f - distFromCenter).coerceIn(0.25f, 1f)
             val sizeBoost = s.box.area.coerceIn(0.02f, 0.55f)
-            kindWeight * s.confidence * (0.6f + centrality * 0.4f) * (0.7f + sizeBoost)
+            var score = kindWeight * s.confidence * (0.6f + centrality * 0.4f) * (0.7f + sizeBoost)
+            if (previousSubject != null) {
+                val overlap = s.box.iou(previousSubject.box)
+                val centerShift = hypot(
+                    s.box.centerX - previousSubject.box.centerX,
+                    s.box.centerY - previousSubject.box.centerY
+                )
+                if (overlap > 0.25f || centerShift < 0.16f) {
+                    score += 0.55f + overlap * 0.35f
+                }
+            }
+            score
         }
     }
 
@@ -62,7 +84,8 @@ object SubjectFramingSolver {
         isFrontCamera: Boolean,
         currentZoomRatio: Float,
         minZoomRatio: Float,
-        maxZoomRatio: Float
+        maxZoomRatio: Float,
+        preferredTargetSide: Int? = null // -1 left, 0 center, +1 right (hysteresis)
     ): SubjectTargetGuide {
         val box = subject.box.clamped()
         val (idealHeight, idealCenterY) = when {
@@ -77,13 +100,24 @@ object SubjectFramingSolver {
         val targetH = idealHeight.coerceIn(0.20f, 0.80f)
         val targetW = (targetH * aspect).coerceIn(0.16f, 0.76f)
 
-        // Lead/nose-room offset: if a face/person looks toward right (+X in raw space), place them
-        // on the LEFT third/golden line so extra breathing room sits ahead of their gaze.
+        // Lead/nose-room offset with left/right hysteresis so the target box doesn't flip at x=0.50.
+        val sideX = when (preferredTargetSide) {
+            -1 -> if (box.centerX > 0.59f) (if (mode == CoachMode.PORTRAIT) GOLDEN_RIGHT else THIRD_RIGHT)
+                  else (if (mode == CoachMode.PORTRAIT) GOLDEN_LEFT else THIRD_LEFT)
+            1 -> if (box.centerX < 0.41f) (if (mode == CoachMode.PORTRAIT) GOLDEN_LEFT else THIRD_LEFT)
+                 else (if (mode == CoachMode.PORTRAIT) GOLDEN_RIGHT else THIRD_RIGHT)
+            0 -> if (abs(box.centerX - 0.5f) > 0.16f) (if (box.centerX < 0.5f) THIRD_LEFT else THIRD_RIGHT) else 0.5f
+            else -> when {
+                mode == CoachMode.PORTRAIT -> if (box.centerX < 0.5f) GOLDEN_LEFT else GOLDEN_RIGHT
+                abs(box.centerX - 0.5f) < 0.08f -> 0.5f
+                box.centerX < 0.5f -> THIRD_LEFT
+                else -> THIRD_RIGHT
+            }
+        }
         val targetCenterX = when {
-            subject.facingDirectionX > 0.12f -> THIRD_LEFT.coerceAtLeast(targetW * 0.5f + 0.06f)
-            subject.facingDirectionX < -0.12f -> THIRD_RIGHT.coerceAtMost(1f - targetW * 0.5f - 0.06f)
-            mode == CoachMode.PORTRAIT -> if (box.centerX < 0.5f) GOLDEN_LEFT else GOLDEN_RIGHT
-            else -> if (abs(box.centerX - 0.5f) < 0.08f) 0.5f else if (box.centerX < 0.5f) THIRD_LEFT else THIRD_RIGHT
+            subject.facingDirectionX > 0.22f -> THIRD_LEFT.coerceAtLeast(targetW * 0.5f + 0.06f)
+            subject.facingDirectionX < -0.22f -> THIRD_RIGHT.coerceAtMost(1f - targetW * 0.5f - 0.06f)
+            else -> sideX
         }
 
         val halfW = targetW * 0.5f

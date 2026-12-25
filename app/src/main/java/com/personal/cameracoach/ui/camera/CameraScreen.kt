@@ -126,15 +126,33 @@ import com.personal.cameracoach.ui.theme.CameraAmber
 import com.personal.cameracoach.ui.theme.CameraCyan
 import com.personal.cameracoach.ui.theme.CameraEmerald
 import com.personal.cameracoach.ui.theme.CameraSurface
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material.icons.outlined.ZoomIn
+import com.personal.cameracoach.hunter.CandidateCrop
+import com.personal.cameracoach.hunter.CandidateCropGenerator
+import com.personal.cameracoach.hunter.HunterMode
+import com.personal.cameracoach.hunter.HunterUiState
+import com.personal.cameracoach.hunter.LockOnMission
+import com.personal.cameracoach.hunter.OfflineAestheticTournament
+import com.personal.cameracoach.hunter.RotationTracker
+import com.personal.cameracoach.hunter.ScoutKeyframe
+import com.personal.cameracoach.hunter.ScoutPin
+import com.personal.cameracoach.hunter.SpatialPinProjector
+import com.personal.cameracoach.hunter.XFeatRunner
+import com.personal.cameracoach.ui.hunter.ShotHunterOverlay
+import com.personal.cameracoach.ui.ideas.rememberBlueprintBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel = viewModel()
@@ -502,16 +520,170 @@ fun CameraScreen(
         )
     }
 
+    val rotationTracker = remember(context) { RotationTracker(context.applicationContext) }
+    val orientation by rotationTracker.orientation.collectAsState()
+    val tournament = remember(context) { OfflineAestheticTournament(context.applicationContext) }
+    var xFeatRunner by remember { mutableStateOf<XFeatRunner?>(null) }
+    var hunterState by remember { mutableStateOf(HunterUiState()) }
+
+    val startInstantHunt: () -> Unit = {
+        coroutineScope.launch {
+            val snapshot = withContext(Dispatchers.Default) {
+                liveCoachAnalyzer.captureLatestFrame(maxDimensionPx = 640)
+            }
+            if (snapshot == null) {
+                viewModel.showInfo("Wait a moment for preview frame")
+                return@launch
+            }
+            val ds = viewModel.uiState.value.directorSnapshot
+            val salSnap = liveCoachAnalyzer.latestSaliencySnapshot()
+            val candidates = CandidateCropGenerator.generateInstantCandidates(
+                subjects = ds.subjects,
+                portal = ds.geometry.portal,
+                maxZoomRatio = viewModel.uiState.value.maxZoomRatio
+            )
+            hunterState = HunterUiState(
+                mode = HunterMode.HUNT_FROZEN,
+                frozenBitmap = snapshot,
+                topCrops = emptyList(),
+                isScoring = true,
+                statusText = "Scoring hidden shots…",
+                useMyStyle = ideasState.sourceMode == com.personal.cameracoach.ideas.IdeasSourceMode.MY_STYLE
+            )
+            liveCoachAnalyzer.setPausedForIdeas(true)
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    tournament.scoreAndRank(
+                        baseBitmap = snapshot,
+                        candidates = candidates,
+                        saliency = salSnap?.values ?: FloatArray(0),
+                        saliencyW = salSnap?.width ?: 0,
+                        saliencyH = salSnap?.height ?: 0,
+                        hasPortal = ds.geometry.portal != null,
+                        useMyStyle = hunterState.useMyStyle
+                    )
+                }
+                hunterState = hunterState.copy(
+                    isScoring = false,
+                    statusText = null,
+                    topCrops = outcome.ranked,
+                    usedEmbeddingModel = outcome.usedEmbeddingModel
+                )
+            } finally {
+                liveCoachAnalyzer.setPausedForIdeas(false)
+            }
+        }
+    }
+
+    val startScout360: () -> Unit = {
+        if (hunterState.mode != HunterMode.SCOUTING_360) {
+            coroutineScope.launch {
+                val runner = xFeatRunner ?: XFeatRunner(context.applicationContext).also { xFeatRunner = it }
+                val keyframes = ArrayList<ScoutKeyframe>(8)
+                val maxZoom = viewModel.uiState.value.maxZoomRatio
+                hunterState = HunterUiState(mode = HunterMode.SCOUTING_360, scoutProgress = 0f, scoutKeyframeCount = 0)
+                val durationMs = 3000L
+                val steps = 7
+                val stepDelay = durationMs / steps
+                for (i in 0 until steps) {
+                    delay(stepDelay)
+                    val bmp = withContext(Dispatchers.Default) {
+                        liveCoachAnalyzer.captureLatestFrame(maxDimensionPx = 512)
+                    }
+                    val orient = rotationTracker.orientation.value
+                    val salSnap = liveCoachAnalyzer.latestSaliencySnapshot()
+                    val ds = viewModel.uiState.value.directorSnapshot
+                    if (bmp != null) {
+                        val kps = withContext(Dispatchers.Default) { runner.extractKeypoints(bmp, maxKeypoints = 48) }
+                        keyframes.add(
+                            ScoutKeyframe(
+                                id = "kf_$i",
+                                bitmap512 = bmp,
+                                azimuthDeg = orient.azimuthDeg,
+                                pitchDeg = orient.pitchDeg,
+                                keypoints = kps,
+                                saliencyValues = salSnap?.values ?: FloatArray(0),
+                                saliencyW = salSnap?.width ?: 0,
+                                saliencyH = salSnap?.height ?: 0,
+                                hasPortal = ds.geometry.portal != null
+                            )
+                        )
+                    }
+                    hunterState = hunterState.copy(
+                        scoutProgress = (i + 1).toFloat() / steps.toFloat(),
+                        scoutKeyframeCount = keyframes.size
+                    )
+                }
+
+                hunterState = hunterState.copy(isScoring = true)
+                liveCoachAnalyzer.setPausedForIdeas(true)
+                try {
+                    val allPins = withContext(Dispatchers.IO) {
+                        val scored = ArrayList<ScoutPin>()
+                        for (kf in keyframes) {
+                            val zoomCrops = CandidateCropGenerator.generateScoutZoomCrops(
+                                baseId = kf.id,
+                                hasPortal = kf.hasPortal,
+                                maxZoomRatio = maxZoom
+                            )
+                            val outcome = tournament.scoreAndRank(
+                                baseBitmap = kf.bitmap512,
+                                candidates = zoomCrops,
+                                saliency = kf.saliencyValues,
+                                saliencyW = kf.saliencyW,
+                                saliencyH = kf.saliencyH,
+                                hasPortal = kf.hasPortal,
+                                useMyStyle = false
+                            )
+                            outcome.ranked.firstOrNull()?.let { winner ->
+                                scored.add(
+                                    ScoutPin(
+                                        id = winner.id,
+                                        label = winner.styleTag,
+                                        tag = winner.styleTag,
+                                        score = winner.score,
+                                        zoomRatio = winner.zoomRatio,
+                                        cropRect = winner.rect,
+                                        azimuthDeg = kf.azimuthDeg,
+                                        pitchDeg = kf.pitchDeg,
+                                        referenceKeypoints = kf.keypoints
+                                    )
+                                )
+                            }
+                        }
+                        scored.sortedByDescending { it.score }.take(3)
+                    }
+                    keyframes.forEach { if (!it.bitmap512.isRecycled) it.bitmap512.recycle() }
+                    hunterState = if (allPins.isNotEmpty()) {
+                        HunterUiState(mode = HunterMode.PINS_ACTIVE, pins = allPins)
+                    } else {
+                        HunterUiState(mode = HunterMode.IDLE)
+                    }
+                } finally {
+                    liveCoachAnalyzer.setPausedForIdeas(false)
+                }
+            }
+        }
+    }
+
+    val clearPins: () -> Unit = {
+        xFeatRunner?.close()
+        xFeatRunner = null
+        hunterState = HunterUiState(mode = HunterMode.IDLE)
+    }
+
     // Lifecycle-aware sensor, orientation, analyzer & CameraX cleanup.
-    DisposableEffect(lifecycleOwner, levelSensorManager, cameraController, liveCoachAnalyzer) {
+    DisposableEffect(lifecycleOwner, levelSensorManager, rotationTracker, cameraController, liveCoachAnalyzer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     levelSensorManager.start()
+                    rotationTracker.start()
                     cameraController.startOrientationTracking()
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     levelSensorManager.stop()
+                    rotationTracker.stop()
                     cameraController.stopOrientationTracking()
                 }
                 else -> Unit
@@ -520,12 +692,16 @@ fun CameraScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             levelSensorManager.start()
+            rotationTracker.start()
             cameraController.startOrientationTracking()
         }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             levelSensorManager.stop()
+            rotationTracker.stop()
             cameraController.stopOrientationTracking()
+            xFeatRunner?.close()
+            xFeatRunner = null
             liveCoachAnalyzer.close()
             cameraController.release()
         }
@@ -551,6 +727,47 @@ fun CameraScreen(
 
     val lastThumbnail = rememberLastPhotoThumbnail(context, uiState.lastCapturedUri)
     val ghostGuideBitmap = rememberStyleBitmap(ideasState.activeGuidePhoto?.filePath)
+    val blueprintBitmap = rememberBlueprintBitmap(ideasState.blueprintPhoto?.filePath)
+
+    // Keep 3D Scout pin screen positions and Lock-On Mission alignment updated from gyro.
+    LaunchedEffect(orientation, hunterState.mode, hunterState.pins, hunterState.activeMission, uiState.zoomRatio) {
+        if (hunterState.mode == HunterMode.PINS_ACTIVE && hunterState.pins.isNotEmpty()) {
+            val projected = hunterState.pins.map { pin ->
+                val proj = SpatialPinProjector.project(
+                    pinAzimuthDeg = pin.azimuthDeg,
+                    pinPitchDeg = pin.pitchDeg,
+                    currentAzimuthDeg = orientation.azimuthDeg,
+                    currentPitchDeg = orientation.pitchDeg
+                )
+                pin.copy(
+                    screenPoint = proj.point,
+                    isVisibleInView = proj.isVisible,
+                    offscreenDirection = proj.offscreenDirection
+                )
+            }
+            hunterState = hunterState.copy(pins = projected)
+        } else if (hunterState.mode == HunterMode.MISSION) {
+            val m = hunterState.activeMission ?: return@LaunchedEffect
+            val zoomOk = abs(uiState.zoomRatio - m.targetZoomRatio) <= 0.18f
+            val angleOk = if (m.isFrom360 && m.targetAzimuthDeg != null) {
+                abs(SpatialPinProjector.shortestAngleDeltaDeg(orientation.azimuthDeg, m.targetAzimuthDeg)) < 6.5f
+            } else {
+                true
+            }
+            val nowLocked = zoomOk && angleOk
+            if (nowLocked != m.isLocked) {
+                if (nowLocked) {
+                    rangefinderHaptics.update(
+                        convergenceScore = 1f,
+                        isLocked = true,
+                        enabled = uiState.hapticsEnabled,
+                        nowMs = SystemClock.elapsedRealtime()
+                    )
+                }
+                hunterState = hunterState.copy(activeMission = m.copy(isLocked = nowLocked))
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -583,7 +800,7 @@ fun CameraScreen(
                 }
         )
 
-        // Optional translucent My Style framing guide overlay
+        // Optional translucent My Style ghost photo overlay
         if (ghostGuideBitmap != null) {
             Image(
                 bitmap = ghostGuideBitmap.asImageBitmap(),
@@ -595,6 +812,18 @@ fun CameraScreen(
             )
         }
 
+        // Optional My Style Sobel contour blueprint overlay (transparent background)
+        if (blueprintBitmap != null) {
+            Image(
+                bitmap = blueprintBitmap.asImageBitmap(),
+                contentDescription = "My Style blueprint trace overlay",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(ideasState.blueprintOpacity.coerceIn(0.10f, 0.40f))
+            )
+        }
+
         // Rule-of-thirds overlay
         if (uiState.showGrid) {
             RuleOfThirdsGrid()
@@ -603,8 +832,68 @@ fun CameraScreen(
         // 60 FPS gliding Leica/rangefinder Visual Director X-Ray HUD
         VisualDirectorHud(
             snapshot = uiState.directorSnapshot,
-            hudMode = uiState.hudMode,
+            hudMode = if (hunterState.mode == HunterMode.HUNT_FROZEN) HudMode.OFF else uiState.hudMode,
             levelMode = levelState.mode
+        )
+
+        // Milestone 5 Shot Hunter / 360 Room Scout / Live Lock-On Mission overlay
+        val missionYawDelta = hunterState.activeMission?.targetAzimuthDeg?.let {
+            SpatialPinProjector.shortestAngleDeltaDeg(orientation.azimuthDeg, it)
+        } ?: 0f
+        val missionPitchDelta = hunterState.activeMission?.targetPitchDeg?.let {
+            SpatialPinProjector.shortestAngleDeltaDeg(orientation.pitchDeg, it)
+        } ?: 0f
+        ShotHunterOverlay(
+            state = hunterState,
+            currentZoomRatio = uiState.zoomRatio,
+            yawDeltaDeg = missionYawDelta,
+            pitchDeltaDeg = missionPitchDelta,
+            onSelectCrop = { crop ->
+                hunterState.frozenBitmap?.let { if (!it.isRecycled) it.recycle() }
+                hunterState = hunterState.copy(
+                    mode = HunterMode.MISSION,
+                    frozenBitmap = null,
+                    activeMission = LockOnMission(
+                        id = crop.id,
+                        title = crop.label,
+                        targetZoomRatio = crop.zoomRatio,
+                        targetCropRect = crop.rect,
+                        isFrom360 = false
+                    )
+                )
+            },
+            onDismissHunt = {
+                hunterState.frozenBitmap?.let { if (!it.isRecycled) it.recycle() }
+                hunterState = HunterUiState(mode = HunterMode.IDLE)
+            },
+            onSelectPin = { pin ->
+                hunterState = hunterState.copy(
+                    mode = HunterMode.MISSION,
+                    activeMission = LockOnMission(
+                        id = pin.id,
+                        title = pin.label,
+                        targetZoomRatio = pin.zoomRatio,
+                        targetCropRect = pin.cropRect,
+                        targetAzimuthDeg = pin.azimuthDeg,
+                        targetPitchDeg = pin.pitchDeg,
+                        isFrom360 = true
+                    )
+                )
+            },
+            onClearPins = clearPins,
+            onMatchZoom = { ratio ->
+                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                cameraController.setZoomRatio(ratio)?.let { applied ->
+                    viewModel.onZoomRatioChanged(applied)
+                }
+            },
+            onCancelMission = {
+                hunterState = if (hunterState.pins.isNotEmpty()) {
+                    hunterState.copy(mode = HunterMode.PINS_ACTIVE, activeMission = null)
+                } else {
+                    HunterUiState(mode = HunterMode.IDLE)
+                }
+            }
         )
 
         // Horizon / Flat-lay level indicator
@@ -844,7 +1133,52 @@ fun CameraScreen(
                 )
             }
 
-            // Compact "Coach Me" button + optional active style guide dismiss chip
+            // Compact Blueprint opacity slider (10%–40%, default 20%) + 1-tap clear when tracing
+            if (ideasState.blueprintPhoto != null) {
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .padding(bottom = 6.dp)
+                        .border(1.dp, CameraCyan.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Trace ${(ideasState.blueprintOpacity * 100f).roundToInt()}%",
+                            color = CameraCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Slider(
+                            value = ideasState.blueprintOpacity,
+                            onValueChange = { v ->
+                                ideasState = ideasState.copy(blueprintOpacity = v.coerceIn(0.10f, 0.40f))
+                            },
+                            valueRange = 0.10f..0.40f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = CameraCyan,
+                                activeTrackColor = CameraCyan,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                            ),
+                            modifier = Modifier.width(120.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Clear blueprint",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { ideasState = ideasState.copy(blueprintPhoto = null) }
+                        )
+                    }
+                }
+            }
+
+            // Unified Shot Hunter button: tap = Find Shots, long-press = Scout 360° + compact Style pill
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -854,7 +1188,44 @@ fun CameraScreen(
                     color = CameraSurface,
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
-                        .border(1.dp, CameraEmerald.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                        .border(1.dp, CameraEmerald.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .combinedClickable(
+                            onClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                startInstantHunt()
+                            },
+                            onLongClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                startScout360()
+                            }
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Explore,
+                            contentDescription = null,
+                            tint = CameraEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Find Shots",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .border(1.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(999.dp))
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -866,18 +1237,18 @@ fun CameraScreen(
                         }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.AutoAwesome,
                             contentDescription = null,
-                            tint = CameraEmerald,
-                            modifier = Modifier.size(16.dp)
+                            tint = CameraCyan,
+                            modifier = Modifier.size(15.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = stringResource(R.string.coach_me),
+                            text = "Style",
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -978,7 +1349,8 @@ fun CameraScreen(
                     val updated = ideasCoordinator.removeStylePhoto(id)
                     ideasState = ideasState.copy(
                         stylePhotos = updated,
-                        activeGuidePhoto = ideasState.activeGuidePhoto?.takeIf { it.id != id }
+                        activeGuidePhoto = ideasState.activeGuidePhoto?.takeIf { it.id != id },
+                        blueprintPhoto = ideasState.blueprintPhoto?.takeIf { it.id != id }
                     )
                 },
                 onClearStylePhotos = {
@@ -986,12 +1358,19 @@ fun CameraScreen(
                     ideasState = ideasState.copy(
                         stylePhotos = emptyList(),
                         activeGuidePhoto = null,
+                        blueprintPhoto = null,
                         lastResult = null
                     )
                 },
                 onToggleGuidePhoto = { photo ->
                     ideasState = ideasState.copy(
                         activeGuidePhoto = photo,
+                        isVisible = if (photo != null) false else ideasState.isVisible
+                    )
+                },
+                onSelectBlueprintPhoto = { photo ->
+                    ideasState = ideasState.copy(
+                        blueprintPhoto = photo,
                         isVisible = if (photo != null) false else ideasState.isVisible
                     )
                 }

@@ -86,6 +86,9 @@ fun VisualDirectorHud(
     var smoothOrbY by remember { mutableFloatStateOf(0.5f) }
     var smoothSeesaw by remember { mutableFloatStateOf(0f) }
     var smoothLightGlow by remember { mutableFloatStateOf(0f) }
+    var smoothPortal by remember { mutableStateOf<SmoothRect?>(null) }
+    var smoothLeftRail by remember { mutableStateOf<SmoothRect?>(null) }
+    var smoothRightRail by remember { mutableStateOf<SmoothRect?>(null) }
 
     val latestSnapshot by rememberUpdatedState(snapshot)
 
@@ -98,8 +101,9 @@ fun VisualDirectorHud(
                 lastNanos = nowNanos
                 frameTickNanos = nowNanos
                 pulsePhase = ((pulsePhase + dt * 3.8f) % (2f * PI.toFloat()))
-                val alpha = 1f - exp(-dt * 12f)
-                val fastAlpha = 1f - exp(-dt * 16f)
+                val calmAlpha = 1f - exp(-dt * 7.5f)
+                val alpha = 1f - exp(-dt * 11f)
+                val fastAlpha = 1f - exp(-dt * 14f)
 
                 val guide = cur.targetGuide
                 if (guide != null) {
@@ -122,16 +126,34 @@ fun VisualDirectorHud(
                     smoothCropBox = null
                 }
 
+                val portal = cur.geometry.portal
+                smoothPortal = if (portal != null) {
+                    val target = NormalizedRect(portal.left, portal.top, portal.right, portal.bottom)
+                    smoothPortal?.lerpTo(target, calmAlpha)
+                        ?: SmoothRect(portal.left, portal.top, portal.right, portal.bottom)
+                } else null
+
+                val ks = cur.geometry.keystone
+                if (ks != null) {
+                    val lr = NormalizedRect(ks.leftRail.x0, ks.leftRail.y0, ks.leftRail.x1, ks.leftRail.y1)
+                    val rr = NormalizedRect(ks.rightRail.x0, ks.rightRail.y0, ks.rightRail.x1, ks.rightRail.y1)
+                    smoothLeftRail = smoothLeftRail?.lerpTo(lr, calmAlpha) ?: SmoothRect(lr.left, lr.top, lr.right, lr.bottom)
+                    smoothRightRail = smoothRightRail?.lerpTo(rr, calmAlpha) ?: SmoothRect(rr.left, rr.top, rr.right, rr.bottom)
+                } else {
+                    smoothLeftRail = null
+                    smoothRightRail = null
+                }
+
                 cur.geometry.vanishingPoint?.let { vp ->
-                    smoothVpX += (vp.point.x - smoothVpX) * alpha
-                    smoothVpY += (vp.point.y - smoothVpY) * alpha
+                    smoothVpX += (vp.point.x - smoothVpX) * calmAlpha
+                    smoothVpY += (vp.point.y - smoothVpY) * calmAlpha
                 }
                 cur.geometry.gravityOrb?.let { orb ->
-                    smoothOrbX += (orb.orb.x - smoothOrbX) * alpha
-                    smoothOrbY += (orb.orb.y - smoothOrbY) * alpha
+                    smoothOrbX += (orb.orb.x - smoothOrbX) * calmAlpha
+                    smoothOrbY += (orb.orb.y - smoothOrbY) * calmAlpha
                 }
-                smoothSeesaw += (cur.attention.seesawBalance - smoothSeesaw) * alpha
-                smoothLightGlow += (cur.lightCompass.glowIntensity - smoothLightGlow) * alpha
+                smoothSeesaw += (cur.attention.seesawBalance - smoothSeesaw) * calmAlpha
+                smoothLightGlow += (cur.lightCompass.glowIntensity - smoothLightGlow) * calmAlpha
             }
         }
     }
@@ -252,9 +274,9 @@ fun VisualDirectorHud(
             val geom = snapshot.geometry
             when {
                 geom.portal != null -> {
-                    val p = geom.portal
+                    val p = smoothPortal ?: geom.portal.let { SmoothRect(it.left, it.top, it.right, it.bottom) }
                     val rect = ViewfinderCoordinateMapper.mapScreenRectToView(
-                        NormalizedRect(p.left, p.top, p.right, p.bottom),
+                        p.toNormalized(),
                         rawW, rawH, rot, size.width, size.height
                     )
                     drawCornerBrackets(rect, CameraCyan.copy(alpha = 0.85f), strokeWidth = strokePx, cornerFrac = 0.14f)
@@ -263,9 +285,11 @@ fun VisualDirectorHud(
                 geom.keystone != null -> {
                     val ks = geom.keystone
                     val railColor = if (ks.isVerticalLocked) CameraEmerald.copy(alpha = 0.88f) else CameraCyan.copy(alpha = 0.72f)
-                    listOf(ks.leftRail, ks.rightRail).forEach { seg ->
-                        val p0 = ViewfinderCoordinateMapper.mapScreenNormalizedToView(seg.x0, seg.y0, rawW, rawH, rot, size.width, size.height)
-                        val p1 = ViewfinderCoordinateMapper.mapScreenNormalizedToView(seg.x1, seg.y1, rawW, rawH, rot, size.width, size.height)
+                    val lr = smoothLeftRail ?: SmoothRect(ks.leftRail.x0, ks.leftRail.y0, ks.leftRail.x1, ks.leftRail.y1)
+                    val rr = smoothRightRail ?: SmoothRect(ks.rightRail.x0, ks.rightRail.y0, ks.rightRail.x1, ks.rightRail.y1)
+                    listOf(lr, rr).forEach { seg ->
+                        val p0 = ViewfinderCoordinateMapper.mapScreenNormalizedToView(seg.left, seg.top, rawW, rawH, rot, size.width, size.height)
+                        val p1 = ViewfinderCoordinateMapper.mapScreenNormalizedToView(seg.right, seg.bottom, rawW, rawH, rot, size.width, size.height)
                         drawLine(railColor, Offset(p0.x, p0.y), Offset(p1.x, p1.y), strokeWidth = thinPx, cap = StrokeCap.Round)
                     }
                     activeSignals++

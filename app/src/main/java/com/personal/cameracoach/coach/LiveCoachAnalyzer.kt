@@ -20,6 +20,7 @@ import com.personal.cameracoach.director.BorderLightCompass
 import com.personal.cameracoach.director.DetectedSubject
 import com.personal.cameracoach.director.DirectorSnapshot
 import com.personal.cameracoach.director.GeometryAnalyzer
+import com.personal.cameracoach.director.GeometryStabilizer
 import com.personal.cameracoach.director.HudMode
 import com.personal.cameracoach.director.LightCompassState
 import com.personal.cameracoach.director.MlsdLineRunner
@@ -93,13 +94,25 @@ class LiveCoachAnalyzer(
     private var lastAttention: AttentionState = AttentionState()
     private var lastGeometry: SceneGeometryState = SceneGeometryState()
     private var lastLightCompass: LightCompassState = LightCompassState()
+    private val geometryStabilizer = GeometryStabilizer()
 
-    // Latest raw frame snapshot retained for instant "Coach Me" capture.
+    // Latest raw frame snapshot retained for instant "Coach Me" / Shot Hunter capture.
     private var latestRgbaCopy: ByteArray? = null
     private var latestWidth = 0
     private var latestHeight = 0
     private var latestRotation = 0
     private var latestFront = false
+    private var latestSaliencyValues: FloatArray? = null
+    private var latestSaliencyW = 0
+    private var latestSaliencyH = 0
+
+    data class SaliencySnapshot(val values: FloatArray, val width: Int, val height: Int)
+
+    fun latestSaliencySnapshot(): SaliencySnapshot? = synchronized(snapshotLock) {
+        val vals = latestSaliencyValues ?: return null
+        if (latestSaliencyW <= 0 || latestSaliencyH <= 0) return null
+        SaliencySnapshot(vals.copyOf(), latestSaliencyW, latestSaliencyH)
+    }
 
     fun updateConfig(mode: CoachMode, hudMode: HudMode, frontCamera: Boolean, enabled: Boolean) {
         val prevMode = currentMode.getAndSet(mode)
@@ -113,6 +126,7 @@ class LiveCoachAnalyzer(
             lastPoseMetrics = null
             lastBlinkLeft = 0f
             lastBlinkRight = 0f
+            geometryStabilizer.reset()
         }
     }
 
@@ -363,6 +377,11 @@ class LiveCoachAnalyzer(
                     fallbackW = lumaGrid.width,
                     fallbackH = lumaGrid.height
                 )
+                synchronized(snapshotLock) {
+                    latestSaliencyValues = salMap.values.copyOf()
+                    latestSaliencyW = salMap.width
+                    latestSaliencyH = salMap.height
+                }
                 lastAttention = AttentionAnalyzer.analyze(
                     saliency = salMap.values,
                     width = salMap.width,
@@ -398,7 +417,7 @@ class LiveCoachAnalyzer(
                     fallbackW = lumaGrid.width,
                     fallbackH = lumaGrid.height
                 )
-                lastGeometry = GeometryAnalyzer.analyze(
+                val rawGeometry = GeometryAnalyzer.analyze(
                     rawSegments = lineResult.segments,
                     lumaGrid = lumaGrid.values,
                     gridWidth = lumaGrid.width,
@@ -407,6 +426,7 @@ class LiveCoachAnalyzer(
                     isFrontCamera = front,
                     isFallbackCv = lineResult.isFallbackCv
                 )
+                lastGeometry = geometryStabilizer.update(rawGeometry, now)
             }
 
             // Build target ghost box & convergence score.
@@ -752,8 +772,12 @@ class LiveCoachAnalyzer(
         }
     }
 
+    /**
+     * Always returns a **fresh owned** ARGB_8888 Bitmap copy because MediaPipe's `MPImage.close()`
+     * may recycle the wrapped Bitmap — passing a shared `uprightBitmap` from Face/Pose detection
+     * into ObjectDetector caused the native `obj_detect` crash on v0.4.0/0.4.1.
+     */
     private fun ensureArgb8888(bitmap: Bitmap): Bitmap {
-        if (bitmap.config == Bitmap.Config.ARGB_8888) return bitmap
         return bitmap.copy(Bitmap.Config.ARGB_8888, false)
     }
 

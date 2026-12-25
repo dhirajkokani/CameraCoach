@@ -72,6 +72,7 @@ import com.personal.cameracoach.ideas.StylePhoto
 import com.personal.cameracoach.ui.theme.CameraAmber
 import com.personal.cameracoach.ui.theme.CameraEmerald
 import kotlinx.coroutines.Dispatchers
+import com.personal.cameracoach.hunter.SobelBlueprintExtractor
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -84,7 +85,9 @@ data class ShotIdeasUiState(
     val statusText: String? = null,
     val errorText: String? = null,
     val lastResult: IdeasResult? = null,
-    val activeGuidePhoto: StylePhoto? = null
+    val activeGuidePhoto: StylePhoto? = null,
+    val blueprintPhoto: StylePhoto? = null,
+    val blueprintOpacity: Float = 0.20f
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -98,7 +101,8 @@ fun ShotIdeasSheet(
     onPickStylePhotos: () -> Unit,
     onRemoveStylePhoto: (String) -> Unit,
     onClearStylePhotos: () -> Unit,
-    onToggleGuidePhoto: (StylePhoto?) -> Unit
+    onToggleGuidePhoto: (StylePhoto?) -> Unit,
+    onSelectBlueprintPhoto: (StylePhoto?) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -180,6 +184,7 @@ fun ShotIdeasSheet(
                 MyStyleSection(
                     photos = state.stylePhotos,
                     activeGuideId = state.activeGuidePhoto?.id,
+                    activeBlueprintId = state.blueprintPhoto?.id,
                     enabled = !state.isBusy,
                     onPickPhotos = onPickStylePhotos,
                     onRemovePhoto = onRemoveStylePhoto,
@@ -189,6 +194,13 @@ fun ShotIdeasSheet(
                             onToggleGuidePhoto(null)
                         } else {
                             onToggleGuidePhoto(photo)
+                        }
+                    },
+                    onSelectBlueprint = { photo ->
+                        if (state.blueprintPhoto?.id == photo.id) {
+                            onSelectBlueprintPhoto(null)
+                        } else {
+                            onSelectBlueprintPhoto(photo)
                         }
                     }
                 )
@@ -310,11 +322,19 @@ fun ShotIdeasSheet(
                                 rank = index + 1,
                                 match = match,
                                 isOverlayActive = state.activeGuidePhoto?.id == match.item.id,
+                                isBlueprintActive = state.blueprintPhoto?.id == match.item.id,
                                 onToggleOverlay = {
                                     if (state.activeGuidePhoto?.id == match.item.id) {
                                         onToggleGuidePhoto(null)
                                     } else {
                                         onToggleGuidePhoto(match.item)
+                                    }
+                                },
+                                onTraceOverlay = {
+                                    if (state.blueprintPhoto?.id == match.item.id) {
+                                        onSelectBlueprintPhoto(null)
+                                    } else {
+                                        onSelectBlueprintPhoto(match.item)
                                     }
                                 }
                             )
@@ -446,11 +466,13 @@ private fun ModelStatusCard(
 private fun MyStyleSection(
     photos: List<StylePhoto>,
     activeGuideId: String?,
+    activeBlueprintId: String?,
     enabled: Boolean,
     onPickPhotos: () -> Unit,
     onRemovePhoto: (String) -> Unit,
     onClearAll: () -> Unit,
-    onToggleGuide: (StylePhoto) -> Unit
+    onToggleGuide: (StylePhoto) -> Unit,
+    onSelectBlueprint: (StylePhoto) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -512,41 +534,67 @@ private fun MyStyleSection(
                 items(photos, key = { it.id }) { photo ->
                     val bitmap = rememberStyleBitmap(photo.filePath)
                     val isGuide = photo.id == activeGuideId
-                    Box(
-                        modifier = Modifier
-                            .size(68.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .border(
-                                width = if (isGuide) 2.dp else 1.dp,
-                                color = if (isGuide) CameraEmerald else Color.White.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .background(Color(0xFF1E293B))
-                            .clickable { onToggleGuide(photo) }
+                    val isBlueprint = photo.id == activeBlueprintId
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = "Style reference",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
                         Box(
                             modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(3.dp)
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.72f))
-                                .clickable(enabled = enabled) { onRemovePhoto(photo.id) },
-                            contentAlignment = Alignment.Center
+                                .size(68.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(
+                                    width = if (isGuide || isBlueprint) 2.dp else 1.dp,
+                                    color = if (isBlueprint) Color(0xFF38BDF8) else if (isGuide) CameraEmerald else Color.White.copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .background(Color(0xFF1E293B))
+                                .clickable { onToggleGuide(photo) }
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Remove photo",
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp)
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "Style reference",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(3.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .clickable(enabled = enabled) { onRemovePhoto(photo.id) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Remove photo",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            color = if (isBlueprint) Color(0xFF0C4A6E) else Color(0xFF1A202C),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .border(
+                                    1.dp,
+                                    if (isBlueprint) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.2f),
+                                    RoundedCornerShape(999.dp)
+                                )
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onSelectBlueprint(photo) }
+                        ) {
+                            Text(
+                                text = if (isBlueprint) "Tracing" else "Trace Overlay",
+                                color = if (isBlueprint) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.85f),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -639,7 +687,9 @@ private fun StyleGuideMatchCard(
     rank: Int,
     match: RankedMatch<StylePhoto>,
     isOverlayActive: Boolean,
-    onToggleOverlay: () -> Unit
+    isBlueprintActive: Boolean,
+    onToggleOverlay: () -> Unit,
+    onTraceOverlay: () -> Unit
 ) {
     val bitmap = rememberStyleBitmap(match.item.filePath)
     val pct = ((match.score.coerceIn(0f, 1f)) * 100f).toInt()
@@ -650,8 +700,8 @@ private fun StyleGuideMatchCard(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isOverlayActive) 2.dp else 1.dp,
-                color = if (isOverlayActive) CameraEmerald else Color.Transparent,
+                width = if (isOverlayActive || isBlueprintActive) 2.dp else 1.dp,
+                color = if (isBlueprintActive) Color(0xFF38BDF8) else if (isOverlayActive) CameraEmerald else Color.Transparent,
                 shape = RoundedCornerShape(14.dp)
             )
             .clickable(onClick = onToggleOverlay)
@@ -688,25 +738,50 @@ private fun StyleGuideMatchCard(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Compare angle, distance, and placement against your saved shot as a visual framing guide.",
+                    text = "Compare angle, distance, and placement against your saved shot.",
                     color = Color.White.copy(alpha = 0.8f),
                     fontSize = 12.sp,
                     lineHeight = 16.sp
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Outlined.Layers,
-                        contentDescription = null,
-                        tint = if (isOverlayActive) CameraEmerald else Color.White.copy(alpha = 0.7f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isOverlayActive) "Showing guide on preview (tap to hide)" else "Show ghost guide on preview",
-                        color = if (isOverlayActive) CameraEmerald else Color.White.copy(alpha = 0.85f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Outlined.Layers,
+                            contentDescription = null,
+                            tint = if (isOverlayActive) CameraEmerald else Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isOverlayActive) "Ghost On" else "Ghost",
+                            color = if (isOverlayActive) CameraEmerald else Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Surface(
+                        color = if (isBlueprintActive) Color(0xFF0C4A6E) else Color(0xFF1F2937),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .border(
+                                1.dp,
+                                if (isBlueprintActive) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.25f),
+                                RoundedCornerShape(999.dp)
+                            )
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onTraceOverlay)
+                    ) {
+                        Text(
+                            text = if (isBlueprintActive) "Tracing" else "Trace Overlay",
+                            color = if (isBlueprintActive) Color(0xFF38BDF8) else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
         }
@@ -722,6 +797,28 @@ fun rememberStyleBitmap(filePath: String?): Bitmap? {
         } else {
             withContext(Dispatchers.IO) {
                 runCatching { BitmapFactory.decodeFile(filePath) }.getOrNull()
+            }
+        }
+    }
+    return bitmap
+}
+
+@Composable
+fun rememberBlueprintBitmap(filePath: String?): Bitmap? {
+    var bitmap by remember(filePath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(filePath) {
+        bitmap = if (filePath == null) {
+            null
+        } else {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val src = BitmapFactory.decodeFile(filePath) ?: return@runCatching null
+                    try {
+                        SobelBlueprintExtractor.extractBlueprintBitmap(src, maxDimPx = 360)
+                    } finally {
+                        if (!src.isRecycled) src.recycle()
+                    }
+                }.getOrNull()
             }
         }
     }

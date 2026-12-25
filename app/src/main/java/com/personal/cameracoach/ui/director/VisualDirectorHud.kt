@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -86,10 +87,13 @@ fun VisualDirectorHud(
     var smoothSeesaw by remember { mutableFloatStateOf(0f) }
     var smoothLightGlow by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(snapshot, hudMode) {
+    val latestSnapshot by rememberUpdatedState(snapshot)
+
+    LaunchedEffect(hudMode) {
         var lastNanos = 0L
         while (true) {
             withFrameNanos { nowNanos ->
+                val cur = latestSnapshot
                 val dt = if (lastNanos == 0L) 1f / 60f else ((nowNanos - lastNanos) / 1e9f).coerceIn(0.001f, 0.08f)
                 lastNanos = nowNanos
                 frameTickNanos = nowNanos
@@ -97,7 +101,7 @@ fun VisualDirectorHud(
                 val alpha = 1f - exp(-dt * 12f)
                 val fastAlpha = 1f - exp(-dt * 16f)
 
-                val guide = snapshot.targetGuide
+                val guide = cur.targetGuide
                 if (guide != null) {
                     smoothSubjectBox = smoothSubjectBox?.lerpTo(guide.subject.box, fastAlpha)
                         ?: SmoothRect(guide.subject.box.left, guide.subject.box.top, guide.subject.box.right, guide.subject.box.bottom)
@@ -108,7 +112,7 @@ fun VisualDirectorHud(
                     smoothTargetBox = null
                 }
 
-                val thief = snapshot.attention.distraction
+                val thief = cur.attention.distraction
                 if (thief != null) {
                     smoothThiefX += (thief.center.x - smoothThiefX) * fastAlpha
                     smoothThiefY += (thief.center.y - smoothThiefY) * fastAlpha
@@ -118,16 +122,16 @@ fun VisualDirectorHud(
                     smoothCropBox = null
                 }
 
-                snapshot.geometry.vanishingPoint?.let { vp ->
+                cur.geometry.vanishingPoint?.let { vp ->
                     smoothVpX += (vp.point.x - smoothVpX) * alpha
                     smoothVpY += (vp.point.y - smoothVpY) * alpha
                 }
-                snapshot.geometry.gravityOrb?.let { orb ->
+                cur.geometry.gravityOrb?.let { orb ->
                     smoothOrbX += (orb.orb.x - smoothOrbX) * alpha
                     smoothOrbY += (orb.orb.y - smoothOrbY) * alpha
                 }
-                smoothSeesaw += (snapshot.attention.seesawBalance - smoothSeesaw) * alpha
-                smoothLightGlow += (snapshot.lightCompass.glowIntensity - smoothLightGlow) * alpha
+                smoothSeesaw += (cur.attention.seesawBalance - smoothSeesaw) * alpha
+                smoothLightGlow += (cur.lightCompass.glowIntensity - smoothLightGlow) * alpha
             }
         }
     }

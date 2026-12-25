@@ -8,6 +8,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.personal.cameracoach.CrashReporter
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
@@ -505,8 +506,12 @@ class LiveCoachAnalyzer(
     )
 
     private fun runFaceLandmarker(bitmap: Bitmap): FaceOutcome? = synchronized(modelLock) {
-        if (faceLoadFailed || closed.get()) return null
+        if (faceLoadFailed || closed.get() ||
+            CrashReporter.isStageDisabled(context, "face_init") ||
+            CrashReporter.isStageDisabled(context, "face_detect")
+        ) return null
         val detector = faceLandmarker ?: try {
+            CrashReporter.markStage(context, "face_init")
             val options = FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(
                     BaseOptions.builder()
@@ -520,14 +525,19 @@ class LiveCoachAnalyzer(
                 .setMinFaceDetectionConfidence(0.5f)
                 .setMinFacePresenceConfidence(0.5f)
                 .build()
-            FaceLandmarker.createFromOptions(context, options).also { faceLandmarker = it }
+            FaceLandmarker.createFromOptions(context, options).also {
+                faceLandmarker = it
+                CrashReporter.clearActiveStage(context)
+            }
         } catch (t: Throwable) {
+            CrashReporter.clearActiveStage(context)
             faceLoadFailed = true
             onModelError("Face coach unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
             return null
         }
 
         return try {
+            CrashReporter.markStage(context, "face_detect")
             val argbBitmap = ensureArgb8888(bitmap)
             val mpImage = BitmapImageBuilder(argbBitmap).build()
             val result = try {
@@ -535,6 +545,7 @@ class LiveCoachAnalyzer(
             } finally {
                 mpImage.close()
                 if (argbBitmap !== bitmap) argbBitmap.recycle()
+                CrashReporter.clearActiveStage(context)
             }
             val landmarks = result.faceLandmarks().firstOrNull() ?: return null
             if (landmarks.size < 264) return null
@@ -572,13 +583,18 @@ class LiveCoachAnalyzer(
                 facingDirectionX = facingX
             )
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             null
         }
     }
 
     private fun runPoseLandmarker(bitmap: Bitmap): PoseOutcome? = synchronized(modelLock) {
-        if (poseLoadFailed || closed.get()) return null
+        if (poseLoadFailed || closed.get() ||
+            CrashReporter.isStageDisabled(context, "pose_init") ||
+            CrashReporter.isStageDisabled(context, "pose_detect")
+        ) return null
         val detector = poseLandmarker ?: try {
+            CrashReporter.markStage(context, "pose_init")
             val options = PoseLandmarker.PoseLandmarkerOptions.builder()
                 .setBaseOptions(
                     BaseOptions.builder()
@@ -591,14 +607,19 @@ class LiveCoachAnalyzer(
                 .setMinPoseDetectionConfidence(0.5f)
                 .setMinPosePresenceConfidence(0.5f)
                 .build()
-            PoseLandmarker.createFromOptions(context, options).also { poseLandmarker = it }
+            PoseLandmarker.createFromOptions(context, options).also {
+                poseLandmarker = it
+                CrashReporter.clearActiveStage(context)
+            }
         } catch (t: Throwable) {
+            CrashReporter.clearActiveStage(context)
             poseLoadFailed = true
             onModelError("Pose coach unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
             return null
         }
 
         return try {
+            CrashReporter.markStage(context, "pose_detect")
             val argbBitmap = ensureArgb8888(bitmap)
             val mpImage = BitmapImageBuilder(argbBitmap).build()
             val result = try {
@@ -606,6 +627,7 @@ class LiveCoachAnalyzer(
             } finally {
                 mpImage.close()
                 if (argbBitmap !== bitmap) argbBitmap.recycle()
+                CrashReporter.clearActiveStage(context)
             }
             val landmarks = result.landmarks().firstOrNull() ?: return null
             if (landmarks.size < 33) return null
@@ -657,13 +679,18 @@ class LiveCoachAnalyzer(
                 facingDirectionX = facingX
             )
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             null
         }
     }
 
     private fun runObjectDetector(bitmap: Bitmap): List<DetectedSubject> = synchronized(modelLock) {
-        if (objectLoadFailed || closed.get()) return emptyList()
+        if (objectLoadFailed || closed.get() ||
+            CrashReporter.isStageDisabled(context, "obj_init") ||
+            CrashReporter.isStageDisabled(context, "obj_detect")
+        ) return emptyList()
         val detector = objectDetector ?: try {
+            CrashReporter.markStage(context, "obj_init")
             val options = ObjectDetector.ObjectDetectorOptions.builder()
                 .setBaseOptions(
                     BaseOptions.builder()
@@ -675,14 +702,19 @@ class LiveCoachAnalyzer(
                 .setMaxResults(5)
                 .setScoreThreshold(0.42f)
                 .build()
-            ObjectDetector.createFromOptions(context, options).also { objectDetector = it }
+            ObjectDetector.createFromOptions(context, options).also {
+                objectDetector = it
+                CrashReporter.clearActiveStage(context)
+            }
         } catch (t: Throwable) {
+            CrashReporter.clearActiveStage(context)
             objectLoadFailed = true
             onModelError("Object lock unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
             return emptyList()
         }
 
         return try {
+            CrashReporter.markStage(context, "obj_detect")
             val argbBitmap = ensureArgb8888(bitmap)
             val mpImage = BitmapImageBuilder(argbBitmap).build()
             val result = try {
@@ -690,6 +722,7 @@ class LiveCoachAnalyzer(
             } finally {
                 mpImage.close()
                 if (argbBitmap !== bitmap) argbBitmap.recycle()
+                CrashReporter.clearActiveStage(context)
             }
             val w = bitmap.width.toFloat().coerceAtLeast(1f)
             val h = bitmap.height.toFloat().coerceAtLeast(1f)
@@ -714,6 +747,7 @@ class LiveCoachAnalyzer(
                 )
             }
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             emptyList()
         }
     }

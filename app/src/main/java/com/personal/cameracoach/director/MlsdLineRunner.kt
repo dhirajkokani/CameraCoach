@@ -4,22 +4,17 @@ import android.content.Context
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
-import org.tensorflow.lite.Interpreter
+import com.personal.cameracoach.CrashReporter
 import java.io.Closeable
-import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
 
 /**
- * Runs `mlsd_fp16.tflite` strictly on CPU (XNNPACK) via LiteRT 2.5.0:
+ * Runs `mlsd_fp16.tflite` strictly on CPU (XNNPACK) via LiteRT 2.5.0 `CompiledModel`:
  * - Inspected input  [0]: `serving_default_args_0`, shape `[1, 4, 512, 512]`, FLOAT32 NCHW,
  *   RGB + constant 1.0 channel scaled as `(x / 127.5f) - 1.0f`.
  * - Inspected output [0]: `serving_default_output_0_output`, shape `[1, 9, 256, 256]`, FLOAT32 TP map.
  *
- * Falls back cleanly to pure-Kotlin Sobel + Hough line detection on luma if the fp16 graph
- * cannot execute on CPU.
+ * Protected by [CrashReporter] native-stage breadcrumbs: if LiteRT rejects the fp16 graph, hits
+ * OOM, or dies natively, this runner automatically switches to pure-Kotlin Sobel + Hough lines.
  */
 class MlsdLineRunner(private val context: Context) : Closeable {
 
@@ -28,31 +23,35 @@ class MlsdLineRunner(private val context: Context) : Closeable {
         val isFallbackCv: Boolean
     )
 
-    private enum class Backend { UNINITIALIZED, COMPILED_MODEL, INTERPRETER, FALLBACK_CV }
+    private enum class Backend { UNINITIALIZED, COMPILED_MODEL, FALLBACK_CV }
 
     private var backend = Backend.UNINITIALIZED
     private var compiledModel: CompiledModel? = null
     private var inputBuffers: List<TensorBuffer> = emptyList()
     private var outputBuffers: List<TensorBuffer> = emptyList()
-    private var interpreter: Interpreter? = null
     private var closed = false
 
     // Preallocated NCHW input buffer (`[1, 4, 512, 512]`), allocated lazily on first X-Ray tick.
     private var inputChw: FloatArray? = null
-    private var directInputBuf: ByteBuffer? = null
-    private var interpreterOutput: ByteBuffer? = null
-    private var interpreterOutputFloats: FloatArray? = null
 
     private fun ensureInitialized() {
         if (backend != Backend.UNINITIALIZED || closed) return
-        // 1. Primary: LiteRT CompiledModel on CPU (2 XNNPACK threads).
+        if (CrashReporter.isStageDisabled(context, STAGE_INIT) ||
+            CrashReporter.isStageDisabled(context, STAGE_RUN)
+        ) {
+            backend = Backend.FALLBACK_CV
+            return
+        }
+
         try {
+            CrashReporter.markStage(context, STAGE_INIT)
             val options = CompiledModel.Options(Accelerator.CPU).apply {
                 cpuOptions = CompiledModel.CpuOptions(numThreads = 2)
             }
             val model = CompiledModel.create(context.assets, MODEL_ASSET, options)
             val ins = model.createInputBuffers()
             val outs = model.createOutputBuffers()
+            CrashReporter.clearActiveStage(context)
             if (ins.isNotEmpty() && outs.isNotEmpty()) {
                 compiledModel = model
                 inputBuffers = ins
@@ -63,30 +62,12 @@ class MlsdLineRunner(private val context: Context) : Closeable {
                 model.close()
             }
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             runCatching { compiledModel?.close() }
             compiledModel = null
         }
 
-        // 2. Secondary: LiteRT Interpreter on CPU with XNNPACK.
-        try {
-            val mapped = mapAsset(MODEL_ASSET)
-            val opts = Interpreter.Options().apply {
-                setNumThreads(2)
-                setUseXNNPACK(true)
-            }
-            val interp = Interpreter(mapped, opts)
-            interp.allocateTensors()
-            interpreter = interp
-            val outCount = GeometryAnalyzer.TP_CHANNELS * GeometryAnalyzer.TP_SIZE * GeometryAnalyzer.TP_SIZE
-            interpreterOutput = ByteBuffer.allocateDirect(outCount * 4).order(ByteOrder.nativeOrder())
-            interpreterOutputFloats = FloatArray(outCount)
-            backend = Backend.INTERPRETER
-            return
-        } catch (_: Throwable) {
-            runCatching { interpreter?.close() }
-            interpreter = null
-        }
-
+        // Classic TFLite Interpreter XNNPACK rejects these fp16 graphs; use fast pure-Kotlin Sobel+Hough fallback.
         backend = Backend.FALLBACK_CV
     }
 
@@ -103,14 +84,14 @@ class MlsdLineRunner(private val context: Context) : Closeable {
             return fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
         ensureInitialized()
-        if (backend == Backend.FALLBACK_CV) {
+        if (backend != Backend.COMPILED_MODEL) {
             return fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
 
         return try {
+            val model = compiledModel ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
             val chw = inputChw ?: FloatArray(4 * SIZE * SIZE).also {
                 inputChw = it
-                // Fill the 4th constant channel once: (1.0 / 127.5) - 1.0 per model card.
                 val onesScaled = (1f / 127.5f) - 1f
                 val plane = SIZE * SIZE
                 val ch3Offset = 3 * plane
@@ -120,43 +101,19 @@ class MlsdLineRunner(private val context: Context) : Closeable {
             }
             fillRgbChannels(chw, packedRgba, rawWidth, rawHeight, rotationDegrees)
 
-            val tp = when (backend) {
-                Backend.COMPILED_MODEL -> {
-                    val model = compiledModel ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    inputBuffers[0].writeFloat(chw)
-                    model.run(inputBuffers, outputBuffers)
-                    outputBuffers[0].readFloat()
-                }
-                Backend.INTERPRETER -> {
-                    val interp = interpreter ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    val outBuf = interpreterOutput ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    val outFloats = interpreterOutputFloats ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    val inBuf = toDirectBuffer(chw)
-                    outBuf.rewind()
-                    interp.run(inBuf, outBuf)
-                    outBuf.rewind()
-                    outBuf.asFloatBuffer().get(outFloats)
-                    outFloats
-                }
-                else -> return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-            }
+            CrashReporter.markStage(context, STAGE_RUN)
+            inputBuffers[0].writeFloat(chw)
+            model.run(inputBuffers, outputBuffers)
+            val tp = outputBuffers[0].readFloat()
+            CrashReporter.clearActiveStage(context)
             val segments = GeometryAnalyzer.decodeMlsdTpMap(tp, GeometryAnalyzer.TP_SIZE)
             LineResult(segments, isFallbackCv = false)
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             releaseNative()
             backend = Backend.FALLBACK_CV
             fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
-    }
-
-    private fun toDirectBuffer(src: FloatArray): ByteBuffer {
-        val needed = src.size * 4
-        val buf = directInputBuf?.takeIf { it.capacity() == needed }
-            ?: ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder()).also { directInputBuf = it }
-        buf.rewind()
-        buf.asFloatBuffer().put(src)
-        buf.rewind()
-        return buf
     }
 
     private fun fillRgbChannels(chw: FloatArray, rgba: ByteArray, rawW: Int, rawH: Int, rotationDegrees: Int) {
@@ -192,14 +149,6 @@ class MlsdLineRunner(private val context: Context) : Closeable {
         return LineResult(segs, isFallbackCv = true)
     }
 
-    private fun mapAsset(assetName: String): MappedByteBuffer {
-        context.assets.openFd(assetName).use { afd ->
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                return fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
-            }
-        }
-    }
-
     private fun releaseNative() {
         inputBuffers.forEach { runCatching { it.close() } }
         outputBuffers.forEach { runCatching { it.close() } }
@@ -207,12 +156,7 @@ class MlsdLineRunner(private val context: Context) : Closeable {
         outputBuffers = emptyList()
         runCatching { compiledModel?.close() }
         compiledModel = null
-        runCatching { interpreter?.close() }
-        interpreter = null
         inputChw = null
-        directInputBuf = null
-        interpreterOutput = null
-        interpreterOutputFloats = null
     }
 
     override fun close() {
@@ -223,6 +167,8 @@ class MlsdLineRunner(private val context: Context) : Closeable {
 
     companion object {
         const val MODEL_ASSET = "mlsd_fp16.tflite"
+        private const val STAGE_INIT = "mlsd_compiled_init"
+        private const val STAGE_RUN = "mlsd_compiled_run"
         private const val SIZE = 512
     }
 }

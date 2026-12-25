@@ -4,21 +4,16 @@ import android.content.Context
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
-import org.tensorflow.lite.Interpreter
+import com.personal.cameracoach.CrashReporter
 import java.io.Closeable
-import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
 
 /**
- * Runs `unisal_fp16.tflite` strictly on CPU (XNNPACK) via LiteRT 2.5.0:
+ * Runs `unisal_fp16.tflite` strictly on CPU (XNNPACK) via LiteRT 2.5.0 `CompiledModel`:
  * - Inspected input  [0]: `serving_default_args_0`, shape `[1, 3, 256, 256]`, FLOAT32 NCHW, ImageNet normalized.
  * - Inspected output [0]: `serving_default_output_0_output`, shape `[1, 1, 256, 256]`, FLOAT32 saliency logits.
  *
- * Samples directly from packed RGBA bytes (zero Bitmap allocations). Falls back gracefully to
- * pure-Kotlin center-surround saliency if the runtime cannot load/execute the fp16 graph on CPU.
+ * Protected by [CrashReporter] native-stage breadcrumbs: if the runtime rejects the fp16 graph,
+ * hits OOM, or dies natively, this runner automatically switches to fast pure-Kotlin saliency.
  */
 class UniSalSaliencyRunner(private val context: Context) : Closeable {
 
@@ -29,31 +24,35 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
         val isFallbackCv: Boolean
     )
 
-    private enum class Backend { UNINITIALIZED, COMPILED_MODEL, INTERPRETER, FALLBACK_CV }
+    private enum class Backend { UNINITIALIZED, COMPILED_MODEL, FALLBACK_CV }
 
     private var backend = Backend.UNINITIALIZED
     private var compiledModel: CompiledModel? = null
     private var inputBuffers: List<TensorBuffer> = emptyList()
     private var outputBuffers: List<TensorBuffer> = emptyList()
-    private var interpreter: Interpreter? = null
     private var closed = false
 
-    // Reusable preallocated buffers (analyzer thread only).
+    // Preallocated NCHW input buffer (`[1, 3, 256, 256]`).
     private val inputChw = FloatArray(3 * SIZE * SIZE)
-    private var interpreterOutput: ByteBuffer? = null
-    private var interpreterOutputFloats: FloatArray? = null
-    private var lumaScratch: FloatArray? = null
 
     private fun ensureInitialized() {
         if (backend != Backend.UNINITIALIZED || closed) return
-        // 1. Primary: LiteRT CompiledModel on CPU (2 XNNPACK threads — gentle on Dimensity 6300 thermals).
+        if (CrashReporter.isStageDisabled(context, STAGE_INIT) ||
+            CrashReporter.isStageDisabled(context, STAGE_RUN)
+        ) {
+            backend = Backend.FALLBACK_CV
+            return
+        }
+
         try {
+            CrashReporter.markStage(context, STAGE_INIT)
             val options = CompiledModel.Options(Accelerator.CPU).apply {
                 cpuOptions = CompiledModel.CpuOptions(numThreads = 2)
             }
             val model = CompiledModel.create(context.assets, MODEL_ASSET, options)
             val ins = model.createInputBuffers()
             val outs = model.createOutputBuffers()
+            CrashReporter.clearActiveStage(context)
             if (ins.isNotEmpty() && outs.isNotEmpty()) {
                 compiledModel = model
                 inputBuffers = ins
@@ -64,30 +63,12 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
                 model.close()
             }
         } catch (_: Throwable) {
+            CrashReporter.clearActiveStage(context)
             runCatching { compiledModel?.close() }
             compiledModel = null
         }
 
-        // 2. Secondary: LiteRT Interpreter API on CPU with XNNPACK.
-        try {
-            val mapped = mapAsset(MODEL_ASSET)
-            val opts = Interpreter.Options().apply {
-                setNumThreads(2)
-                setUseXNNPACK(true)
-            }
-            val interp = Interpreter(mapped, opts)
-            interp.allocateTensors()
-            interpreter = interp
-            interpreterOutput = ByteBuffer.allocateDirect(SIZE * SIZE * 4).order(ByteOrder.nativeOrder())
-            interpreterOutputFloats = FloatArray(SIZE * SIZE)
-            backend = Backend.INTERPRETER
-            return
-        } catch (_: Throwable) {
-            runCatching { interpreter?.close() }
-            interpreter = null
-        }
-
-        // 3. Safe pure-Kotlin fallback (never crashes Live Coach).
+        // Classic TFLite Interpreter XNNPACK rejects these fp16 graphs; use clean pure-Kotlin CV fallback.
         backend = Backend.FALLBACK_CV
     }
 
@@ -104,54 +85,26 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
             return fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
         ensureInitialized()
-
-        if (backend == Backend.FALLBACK_CV) {
+        if (backend != Backend.COMPILED_MODEL) {
             return fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
 
         return try {
+            val model = compiledModel ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
             fillInputChw(packedRgba, rawWidth, rawHeight, rotationDegrees)
-            when (backend) {
-                Backend.COMPILED_MODEL -> {
-                    val model = compiledModel ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    inputBuffers[0].writeFloat(inputChw)
-                    model.run(inputBuffers, outputBuffers)
-                    val rawOut = outputBuffers[0].readFloat()
-                    // Downsample 256×256 -> 64×64 for super fast attention & distraction scoring.
-                    val ds = downsampleNormalized(rawOut, SIZE, SIZE, OUT_SIZE, OUT_SIZE)
-                    SaliencyMapResult(ds, OUT_SIZE, OUT_SIZE, isFallbackCv = false)
-                }
-                Backend.INTERPRETER -> {
-                    val interp = interpreter ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    val outBuf = interpreterOutput ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    val outFloats = interpreterOutputFloats ?: return fallbackResult(fallbackLuma, fallbackW, fallbackH)
-                    outBuf.rewind()
-                    interp.run(inputChwToByteBuffer(), outBuf)
-                    outBuf.rewind()
-                    outBuf.asFloatBuffer().get(outFloats)
-                    val ds = downsampleNormalized(outFloats, SIZE, SIZE, OUT_SIZE, OUT_SIZE)
-                    SaliencyMapResult(ds, OUT_SIZE, OUT_SIZE, isFallbackCv = false)
-                }
-                else -> fallbackResult(fallbackLuma, fallbackW, fallbackH)
-            }
+            CrashReporter.markStage(context, STAGE_RUN)
+            inputBuffers[0].writeFloat(inputChw)
+            model.run(inputBuffers, outputBuffers)
+            val rawOut = outputBuffers[0].readFloat()
+            CrashReporter.clearActiveStage(context)
+            val ds = downsampleNormalized(rawOut, SIZE, SIZE, OUT_SIZE, OUT_SIZE)
+            SaliencyMapResult(ds, OUT_SIZE, OUT_SIZE, isFallbackCv = false)
         } catch (_: Throwable) {
-            // If runtime execution fails (e.g. XNNPACK delegate op rejection or OOM), downgrade permanently.
+            CrashReporter.clearActiveStage(context)
             releaseNative()
             backend = Backend.FALLBACK_CV
             fallbackResult(fallbackLuma, fallbackW, fallbackH)
         }
-    }
-
-    private var directInputBuf: ByteBuffer? = null
-
-    private fun inputChwToByteBuffer(): ByteBuffer {
-        val needed = inputChw.size * 4
-        val buf = directInputBuf?.takeIf { it.capacity() == needed }
-            ?: ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder()).also { directInputBuf = it }
-        buf.rewind()
-        buf.asFloatBuffer().put(inputChw)
-        buf.rewind()
-        return buf
     }
 
     private fun fillInputChw(rgba: ByteArray, rawW: Int, rawH: Int, rotationDegrees: Int) {
@@ -212,14 +165,6 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
         return SaliencyMapResult(sal, w, h, isFallbackCv = true)
     }
 
-    private fun mapAsset(assetName: String): MappedByteBuffer {
-        context.assets.openFd(assetName).use { afd ->
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                return fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
-            }
-        }
-    }
-
     private fun releaseNative() {
         inputBuffers.forEach { runCatching { it.close() } }
         outputBuffers.forEach { runCatching { it.close() } }
@@ -227,11 +172,6 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
         outputBuffers = emptyList()
         runCatching { compiledModel?.close() }
         compiledModel = null
-        runCatching { interpreter?.close() }
-        interpreter = null
-        interpreterOutput = null
-        interpreterOutputFloats = null
-        directInputBuf = null
     }
 
     override fun close() {
@@ -242,6 +182,8 @@ class UniSalSaliencyRunner(private val context: Context) : Closeable {
 
     companion object {
         const val MODEL_ASSET = "unisal_fp16.tflite"
+        private const val STAGE_INIT = "unisal_compiled_init"
+        private const val STAGE_RUN = "unisal_compiled_run"
         private const val SIZE = 256
         private const val OUT_SIZE = 64
         private const val MEAN_R = 0.485f

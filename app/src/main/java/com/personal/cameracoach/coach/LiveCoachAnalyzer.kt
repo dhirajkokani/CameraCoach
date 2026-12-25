@@ -11,7 +11,23 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+import com.personal.cameracoach.director.AttentionAnalyzer
+import com.personal.cameracoach.director.AttentionState
+import com.personal.cameracoach.director.BorderLightCompass
+import com.personal.cameracoach.director.DetectedSubject
+import com.personal.cameracoach.director.DirectorSnapshot
+import com.personal.cameracoach.director.GeometryAnalyzer
+import com.personal.cameracoach.director.HudMode
+import com.personal.cameracoach.director.LightCompassState
+import com.personal.cameracoach.director.MlsdLineRunner
+import com.personal.cameracoach.director.NormalizedRect
+import com.personal.cameracoach.director.SceneGeometryState
+import com.personal.cameracoach.director.SubjectFramingSolver
+import com.personal.cameracoach.director.SubjectKind
+import com.personal.cameracoach.director.UniSalSaliencyRunner
+import com.personal.cameracoach.director.ViewfinderCoordinateMapper
 import com.personal.cameracoach.sensor.LevelState
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -21,52 +37,82 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * CameraX [ImageAnalysis.Analyzer] running at ~6 fps with stale frames dropped via
+ * CameraX [ImageAnalysis.Analyzer] running at ~6–7 fps total with stale frames dropped via
  * [ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST].
  *
- * Optimized for smooth preview FPS on MediaTek Dimensity 6300:
- * - Reuses RGBA byte buffers across frames (minimal GC churn).
- * - Samples luminance directly from the packed ByteArray (zero getPixel JNI calls).
- * - Skips Bitmap creation altogether in Food/Scenery modes unless a "Coach Me" snapshot is requested.
- * - Uses fast nearest-neighbor rotation when feeding MediaPipe's internal 192–256px models.
+ * Uses a round-robin scheduler across ticks to keep MediaTek Dimensity 6300 thermals cool and
+ * preview silky smooth:
+ * - Tick A (0): Subject detection (Face with blendshapes / Pose / EfficientDet-Lite0 on CPU).
+ * - Tick B (1): UniSal eye-gaze saliency (or pure-Kotlin fallback) + 8-sector Border Light Compass.
+ * - Tick C (2): M-LSD line/portal geometry (or Sobel+Hough fallback) when in X-Ray mode.
  */
 class LiveCoachAnalyzer(
     private val context: Context,
     private val levelStateProvider: () -> LevelState,
+    private val zoomStateProvider: () -> Triple<Float, Float, Float>,
     private val onFrameAnalyzed: (CoachFrameInput) -> Unit,
+    private val onDirectorUpdate: (DirectorSnapshot) -> Unit,
     private val onModelError: (String) -> Unit
 ) : ImageAnalysis.Analyzer, Closeable {
 
     private val currentMode = AtomicReference(CoachMode.PORTRAIT)
+    private val currentHudMode = AtomicReference(HudMode.X_RAY)
     private val isFrontCamera = AtomicBoolean(false)
     private val isEnabled = AtomicBoolean(true)
     private val isPaused = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val frameErrorReported = AtomicBoolean(false)
+    private val pinnedSubjectId = AtomicReference<String?>(null)
 
     private var lastAnalyzedAtMs = 0L
+    private var tickCounter = 0
     private val modelLock = Any()
     private val snapshotLock = Any()
+
     private var faceLandmarker: FaceLandmarker? = null
     private var poseLandmarker: PoseLandmarker? = null
+    private var objectDetector: ObjectDetector? = null
+    private var uniSalRunner: UniSalSaliencyRunner? = null
+    private var mlsdRunner: MlsdLineRunner? = null
+
     private var faceLoadFailed = false
     private var poseLoadFailed = false
+    private var objectLoadFailed = false
 
     // Reusable analysis scratch buffers (single-thread analyzer executor only).
     private var reusablePackedBytes: ByteArray? = null
     private var reusableRowBytes: ByteArray? = null
 
-    // Latest raw frame snapshot retained for instant "Coach Me" capture (capped copy on demand).
+    // Cached round-robin state so every tick emits a smooth, complete DirectorSnapshot.
+    private var lastRawSubjects: List<DetectedSubject> = emptyList()
+    private var lastFaceMetrics: FaceMetrics? = null
+    private var lastPoseMetrics: PoseMetrics? = null
+    private var lastBlinkLeft: Float = 0f
+    private var lastBlinkRight: Float = 0f
+    private var lastAttention: AttentionState = AttentionState()
+    private var lastGeometry: SceneGeometryState = SceneGeometryState()
+    private var lastLightCompass: LightCompassState = LightCompassState()
+
+    // Latest raw frame snapshot retained for instant "Coach Me" capture.
     private var latestRgbaCopy: ByteArray? = null
     private var latestWidth = 0
     private var latestHeight = 0
     private var latestRotation = 0
     private var latestFront = false
 
-    fun updateConfig(mode: CoachMode, frontCamera: Boolean, enabled: Boolean) {
-        currentMode.set(mode)
-        isFrontCamera.set(frontCamera)
+    fun updateConfig(mode: CoachMode, hudMode: HudMode, frontCamera: Boolean, enabled: Boolean) {
+        val prevMode = currentMode.getAndSet(mode)
+        currentHudMode.set(hudMode)
+        val prevFront = isFrontCamera.getAndSet(frontCamera)
         isEnabled.set(enabled)
+        if (prevMode != mode || prevFront != frontCamera) {
+            pinnedSubjectId.set(null)
+            lastRawSubjects = emptyList()
+            lastFaceMetrics = null
+            lastPoseMetrics = null
+            lastBlinkLeft = 0f
+            lastBlinkRight = 0f
+        }
     }
 
     fun setPausedForIdeas(paused: Boolean) {
@@ -74,9 +120,42 @@ class LiveCoachAnalyzer(
     }
 
     /**
-     * Returns an upright, screen-oriented snapshot of the most recent live camera frame,
-     * resized so its longest edge is at most [maxDimensionPx].
+     * Hit-tests a screen tap in PreviewView pixel coordinates against the most recent detected
+     * subjects. Returns `true` if a subject was locked/pinned by the tap.
      */
+    fun onTapAtScreen(viewX: Float, viewY: Float, viewWidth: Float, viewHeight: Float): Boolean {
+        val width: Int
+        val height: Int
+        val rotation: Int
+        val front: Boolean
+        synchronized(snapshotLock) {
+            width = latestWidth
+            height = latestHeight
+            rotation = latestRotation
+            front = latestFront
+        }
+        if (width <= 0 || height <= 0 || viewWidth <= 0f || viewHeight <= 0f) return false
+
+        val rawPt = ViewfinderCoordinateMapper.mapViewToNormalized(
+            viewX = viewX,
+            viewY = viewY,
+            rawImageWidth = width,
+            rawImageHeight = height,
+            rotationDegrees = rotation,
+            isFrontCamera = front,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight
+        )
+        val hit = SubjectFramingSolver.findSubjectAtTap(lastRawSubjects, rawPt.x, rawPt.y)
+        return if (hit != null) {
+            pinnedSubjectId.set(hit.id)
+            true
+        } else {
+            pinnedSubjectId.set(null)
+            false
+        }
+    }
+
     fun captureLatestFrame(maxDimensionPx: Int = 512): Bitmap? {
         val bytes: ByteArray
         val width: Int
@@ -113,21 +192,12 @@ class LiveCoachAnalyzer(
             rawBitmap
         } else {
             val transformed = Bitmap.createBitmap(
-                rawBitmap,
-                0,
-                0,
-                rawBitmap.width,
-                rawBitmap.height,
-                matrix,
-                true
+                rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
             )
-            if (transformed !== rawBitmap) {
-                rawBitmap.recycle()
-            }
+            if (transformed !== rawBitmap) rawBitmap.recycle()
             transformed
         }
 
-        // Guard rounding edge cases so output never exceeds maxDimensionPx.
         val finalMax = max(result.width, result.height)
         if (finalMax > maxDimensionPx) {
             val downScale = maxDimensionPx.toFloat() / finalMax.toFloat()
@@ -145,7 +215,7 @@ class LiveCoachAnalyzer(
             if (closed.get() || !isEnabled.get() || isPaused.get()) return
 
             val now = SystemClock.elapsedRealtime()
-            // 165 ms minimum gap targets ~6.0 fps (middle of 5–8 fps range) for higher preview smoothness.
+            // ~6.8 fps total; interleaved round-robin across 3 ticks keeps CPU cool.
             if (now - lastAnalyzedAtMs < MIN_ANALYSIS_INTERVAL_MS) return
             lastAnalyzedAtMs = now
 
@@ -156,12 +226,8 @@ class LiveCoachAnalyzer(
             val requiredSize = width * height * 4
             val rowLen = width * 4
 
-            if (reusablePackedBytes?.size != requiredSize) {
-                reusablePackedBytes = ByteArray(requiredSize)
-            }
-            if (reusableRowBytes?.size != rowLen) {
-                reusableRowBytes = ByteArray(rowLen)
-            }
+            if (reusablePackedBytes?.size != requiredSize) reusablePackedBytes = ByteArray(requiredSize)
+            if (reusableRowBytes?.size != rowLen) reusableRowBytes = ByteArray(rowLen)
 
             val packed = RgbaBufferPacker.pack(
                 buffer = plane.buffer,
@@ -175,9 +241,7 @@ class LiveCoachAnalyzer(
 
             val front = isFrontCamera.get()
             synchronized(snapshotLock) {
-                if (latestRgbaCopy?.size != packed.size) {
-                    latestRgbaCopy = ByteArray(packed.size)
-                }
+                if (latestRgbaCopy?.size != packed.size) latestRgbaCopy = ByteArray(packed.size)
                 System.arraycopy(packed, 0, latestRgbaCopy!!, 0, packed.size)
                 latestWidth = width
                 latestHeight = height
@@ -186,66 +250,236 @@ class LiveCoachAnalyzer(
             }
 
             val mode = currentMode.get()
-            // Fast direct byte-array luma grid (zero Bitmap.getPixel calls, immune to MPImage recycling).
-            val lumaGrid = FrameMetricsExtractor.sampleLumaGridFromRgba(
-                rgbaBytes = packed,
-                rawWidth = width,
-                rawHeight = height,
-                rotationDegrees = rotation
-            )
+            val hudMode = currentHudMode.get()
+            val levelState = levelStateProvider()
+            val (curZoom, minZoom, maxZoom) = zoomStateProvider()
 
-            var faceMetrics: FaceMetrics? = null
-            var poseMetrics: PoseMetrics? = null
-            var subjectBox: FrameMetricsExtractor.SubjectBox? = null
+            // Fast byte-array luma grid (32×24, zero Bitmap.getPixel calls).
+            val lumaGrid = FrameMetricsExtractor.sampleLumaGridFromRgba(packed, width, height, rotation)
 
-            if (mode.usesFaceModel || mode.usesPoseModel) {
+            val tickSlot = tickCounter % 3
+            tickCounter++
+
+            // Tick A (0): Subject Detection (Face with blendshapes / Pose / EfficientDet-Lite0)
+            if (tickSlot == 0 || lastRawSubjects.isEmpty() && mode != CoachMode.SCENERY) {
                 val uprightBitmap = packedRgbaToUprightBitmap(packed, width, height, rotation)
                 try {
+                    val detected = ArrayList<DetectedSubject>(6)
+                    var faceMetrics: FaceMetrics? = null
+                    var poseMetrics: PoseMetrics? = null
+                    var blinkL = 0f
+                    var blinkR = 0f
+
                     if (mode.usesFaceModel) {
-                        faceMetrics = runFaceLandmarker(uprightBitmap)
-                        faceMetrics?.let {
-                            subjectBox = FrameMetricsExtractor.SubjectBox(
-                                minX = it.minRawX,
-                                maxX = it.maxRawX,
-                                minY = it.minY,
-                                maxY = it.maxY
+                        val faceOutcome = runFaceLandmarker(uprightBitmap)
+                        if (faceOutcome != null) {
+                            faceMetrics = faceOutcome.metrics
+                            blinkL = faceOutcome.blinkLeft
+                            blinkR = faceOutcome.blinkRight
+                            detected.add(
+                                DetectedSubject(
+                                    id = "face_0",
+                                    kind = SubjectKind.FACE,
+                                    label = "Face",
+                                    box = NormalizedRect(
+                                        faceOutcome.metrics.minRawX,
+                                        faceOutcome.metrics.minY,
+                                        faceOutcome.metrics.maxRawX,
+                                        faceOutcome.metrics.maxY
+                                    ).clamped(),
+                                    confidence = 0.95f,
+                                    facingDirectionX = faceOutcome.facingDirectionX
+                                )
                             )
                         }
-                    } else {
-                        poseMetrics = runPoseLandmarker(uprightBitmap)
-                        poseMetrics?.let {
-                            subjectBox = FrameMetricsExtractor.SubjectBox(
-                                minX = it.minRawX,
-                                maxX = it.maxRawX,
-                                minY = it.minY,
-                                maxY = it.maxY
+                    } else if (mode.usesPoseModel) {
+                        val poseOutcome = runPoseLandmarker(uprightBitmap)
+                        if (poseOutcome != null) {
+                            poseMetrics = poseOutcome.metrics
+                            detected.add(
+                                DetectedSubject(
+                                    id = "person_0",
+                                    kind = SubjectKind.PERSON,
+                                    label = "Person",
+                                    box = NormalizedRect(
+                                        poseOutcome.metrics.minRawX,
+                                        poseOutcome.metrics.minY,
+                                        poseOutcome.metrics.maxRawX,
+                                        poseOutcome.metrics.maxY
+                                    ).clamped(),
+                                    confidence = 0.92f,
+                                    facingDirectionX = poseOutcome.facingDirectionX
+                                )
                             )
                         }
                     }
+
+                    // Run EfficientDet-Lite0 for universal subjects in Food/Scenery OR when Portrait/Full Body has no face/pose.
+                    val needObjectDet = (!mode.usesFaceModel && !mode.usesPoseModel) || detected.isEmpty()
+                    if (needObjectDet) {
+                        detected.addAll(runObjectDetector(uprightBitmap))
+                    }
+
+                    lastFaceMetrics = faceMetrics
+                    lastPoseMetrics = poseMetrics
+                    lastBlinkLeft = blinkL
+                    lastBlinkRight = blinkR
+                    lastRawSubjects = detected
                 } finally {
-                    if (!uprightBitmap.isRecycled) {
-                        uprightBitmap.recycle()
-                    }
+                    if (!uprightBitmap.isRecycled) uprightBitmap.recycle()
                 }
             }
 
-            val lighting = FrameMetricsExtractor.extractLighting(lumaGrid, subjectBox)
-            val saliency = if (!mode.usesFaceModel && !mode.usesPoseModel) {
+            val activeRawSubject = SubjectFramingSolver.selectActiveSubject(
+                subjects = lastRawSubjects,
+                pinnedSubjectId = pinnedSubjectId.get()
+            )
+            if (activeRawSubject == null && pinnedSubjectId.get() != null) {
+                pinnedSubjectId.set(null)
+            }
+
+            val subjectBoxForLighting = activeRawSubject?.let {
+                FrameMetricsExtractor.SubjectBox(it.box.left, it.box.right, it.box.top, it.box.bottom)
+            }
+            val lighting = FrameMetricsExtractor.extractLighting(lumaGrid, subjectBoxForLighting)
+            val saliencyMetrics = if (!mode.usesFaceModel && !mode.usesPoseModel) {
                 FrameMetricsExtractor.extractSaliency(lumaGrid)
             } else {
                 SaliencyMetrics()
             }
 
+            // Tick B (1): Eye-Steal Radar (UniSal CPU or CV fallback) + 8-sector Border Light Compass
+            if (tickSlot == 1) {
+                val runner = synchronized(modelLock) {
+                    uniSalRunner ?: UniSalSaliencyRunner(context).also { uniSalRunner = it }
+                }
+                val salMap = runner.inferFromPackedRgba(
+                    packedRgba = packed,
+                    rawWidth = width,
+                    rawHeight = height,
+                    rotationDegrees = rotation,
+                    fallbackLuma = lumaGrid.values,
+                    fallbackW = lumaGrid.width,
+                    fallbackH = lumaGrid.height
+                )
+                lastAttention = AttentionAnalyzer.analyze(
+                    saliency = salMap.values,
+                    width = salMap.width,
+                    height = salMap.height,
+                    subjectBoxRaw = activeRawSubject?.box,
+                    isFrontCamera = front,
+                    currentZoomRatio = curZoom,
+                    minZoomRatio = minZoom,
+                    maxZoomRatio = maxZoom,
+                    isFallbackCv = salMap.isFallbackCv
+                )
+                lastLightCompass = BorderLightCompass.compute(
+                    lumaGrid = lumaGrid.values,
+                    width = lumaGrid.width,
+                    height = lumaGrid.height,
+                    subjectLuminance = lighting.subjectLuminance,
+                    backgroundLuminance = lighting.backgroundLuminance,
+                    isFrontCamera = front
+                )
+            }
+
+            // Tick C (2): Portal, Keystone & Vanishing Point Geometry (M-LSD CPU or Sobel+Hough fallback)
+            if (tickSlot == 2 && (hudMode == HudMode.X_RAY || mode == CoachMode.SCENERY)) {
+                val runner = synchronized(modelLock) {
+                    mlsdRunner ?: MlsdLineRunner(context).also { mlsdRunner = it }
+                }
+                val lineResult = runner.inferFromPackedRgba(
+                    packedRgba = packed,
+                    rawWidth = width,
+                    rawHeight = height,
+                    rotationDegrees = rotation,
+                    fallbackLuma = lumaGrid.values,
+                    fallbackW = lumaGrid.width,
+                    fallbackH = lumaGrid.height
+                )
+                lastGeometry = GeometryAnalyzer.analyze(
+                    rawSegments = lineResult.segments,
+                    lumaGrid = lumaGrid.values,
+                    gridWidth = lumaGrid.width,
+                    gridHeight = lumaGrid.height,
+                    hasSubject = activeRawSubject != null,
+                    isFrontCamera = front,
+                    isFallbackCv = lineResult.isFallbackCv
+                )
+            }
+
+            // Build target ghost box & convergence score.
+            val targetGuide = activeRawSubject?.let {
+                SubjectFramingSolver.computeGuide(
+                    subject = it,
+                    mode = mode,
+                    isLevel = levelState.isLevel,
+                    isFrontCamera = front,
+                    currentZoomRatio = curZoom,
+                    minZoomRatio = minZoom,
+                    maxZoomRatio = maxZoom
+                )
+            }
+
+            val screenSubjects = lastRawSubjects.map { s ->
+                s.copy(box = ViewfinderCoordinateMapper.toScreenNormalized(s.box, front))
+            }
+
+            val convergence = when {
+                targetGuide != null -> {
+                    val purityBoost = if (lastAttention.distraction == null) 1f else 0.65f
+                    (targetGuide.alignmentScore * 0.8f + (if (levelState.isLevel) 0.2f else 0f)) * purityBoost
+                }
+                lastGeometry.vanishingPoint != null -> if (lastGeometry.vanishingPoint!!.isAligned) 1f else 0.55f
+                lastGeometry.keystone != null -> if (lastGeometry.keystone!!.isVerticalLocked) 1f else 0.55f
+                lastGeometry.gravityOrb != null -> if (lastGeometry.gravityOrb!!.isAligned) 1f else 0.55f
+                else -> 0f
+            }.coerceIn(0f, 1f)
+
+            val isFullyLocked = targetGuide?.isLocked == true && lastAttention.distraction == null
+            val activeChip = when {
+                isFullyLocked -> "LOCKED"
+                lastAttention.distraction != null && lastAttention.distraction?.suggestedZoomRatio != null ->
+                    "Zoom ${SubjectFramingSolver.formatZoom(lastAttention.distraction!!.suggestedZoomRatio!!)}x"
+                targetGuide?.cueLabel != null -> targetGuide.cueLabel
+                lastGeometry.portal != null -> "PORTAL"
+                lastGeometry.keystone?.isVerticalLocked == true -> "LEVEL WALLS"
+                else -> null
+            }
+
             if (!closed.get() && !isPaused.get()) {
+                onDirectorUpdate(
+                    DirectorSnapshot(
+                        timestampMs = now,
+                        analysisWidth = width,
+                        analysisHeight = height,
+                        rotationDegrees = rotation,
+                        isFrontCamera = front,
+                        subjects = screenSubjects,
+                        lockedSubjectId = activeRawSubject?.id,
+                        targetGuide = targetGuide,
+                        attention = lastAttention,
+                        geometry = lastGeometry,
+                        lightCompass = lastLightCompass,
+                        blinkLeft = lastBlinkLeft,
+                        blinkRight = lastBlinkRight,
+                        hasFaceDetected = lastFaceMetrics != null,
+                        isLevel = levelState.isLevel,
+                        motionMagnitude = levelState.motionMagnitude,
+                        convergenceScore = convergence,
+                        isFullyLocked = isFullyLocked,
+                        activeChipLabel = activeChip
+                    )
+                )
                 onFrameAnalyzed(
                     CoachFrameInput(
                         mode = mode,
                         isFrontCamera = front,
-                        levelState = levelStateProvider(),
+                        levelState = levelState,
                         lighting = lighting,
-                        saliency = saliency,
-                        face = faceMetrics,
-                        pose = poseMetrics
+                        saliency = saliencyMetrics,
+                        face = lastFaceMetrics,
+                        pose = lastPoseMetrics
                     )
                 )
             }
@@ -258,7 +492,19 @@ class LiveCoachAnalyzer(
         }
     }
 
-    private fun runFaceLandmarker(bitmap: Bitmap): FaceMetrics? = synchronized(modelLock) {
+    private data class FaceOutcome(
+        val metrics: FaceMetrics,
+        val blinkLeft: Float,
+        val blinkRight: Float,
+        val facingDirectionX: Float
+    )
+
+    private data class PoseOutcome(
+        val metrics: PoseMetrics,
+        val facingDirectionX: Float
+    )
+
+    private fun runFaceLandmarker(bitmap: Bitmap): FaceOutcome? = synchronized(modelLock) {
         if (faceLoadFailed || closed.get()) return null
         val detector = faceLandmarker ?: try {
             val options = FaceLandmarker.FaceLandmarkerOptions.builder()
@@ -270,6 +516,7 @@ class LiveCoachAnalyzer(
                 )
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumFaces(1)
+                .setOutputFaceBlendshapes(true)
                 .setMinFaceDetectionConfidence(0.5f)
                 .setMinFacePresenceConfidence(0.5f)
                 .build()
@@ -287,43 +534,49 @@ class LiveCoachAnalyzer(
                 detector.detect(mpImage)
             } finally {
                 mpImage.close()
-                if (argbBitmap !== bitmap) {
-                    argbBitmap.recycle()
-                }
+                if (argbBitmap !== bitmap) argbBitmap.recycle()
             }
             val landmarks = result.faceLandmarks().firstOrNull() ?: return null
             if (landmarks.size < 264) return null
 
-            var minX = 1f
-            var maxX = 0f
-            var minY = 1f
-            var maxY = 0f
+            var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
             for (lm in landmarks) {
-                val x = lm.x()
-                val y = lm.y()
-                if (x < minX) minX = x
-                if (x > maxX) maxX = x
-                if (y < minY) minY = y
-                if (y > maxY) maxY = y
+                val x = lm.x(); val y = lm.y()
+                if (x < minX) minX = x; if (x > maxX) maxX = x
+                if (y < minY) minY = y; if (y > maxY) maxY = y
+            }
+            val faceSpanY = (maxY - minY).coerceAtLeast(0.05f)
+            val faceSpanX = (maxX - minX).coerceAtLeast(0.05f)
+            val crownTopY = minY - faceSpanY * 0.14f
+            val eyeMidX = (landmarks[33].x() + landmarks[263].x()) * 0.5f
+            val eyeLineY = (landmarks[33].y() + landmarks[263].y()) * 0.5f
+            val noseX = landmarks[1].x()
+            val facingX = ((noseX - eyeMidX) / (faceSpanX * 0.5f)).coerceIn(-1f, 1f)
+
+            var blinkL = 0f
+            var blinkR = 0f
+            val blendshapes = result.faceBlendshapes().orElse(emptyList()).firstOrNull()
+            if (blendshapes != null) {
+                for (cat in blendshapes) {
+                    when (cat.categoryName()) {
+                        "eyeBlinkLeft" -> blinkL = cat.score()
+                        "eyeBlinkRight" -> blinkR = cat.score()
+                    }
+                }
             }
 
-            val faceSpanY = (maxY - minY).coerceAtLeast(0.05f)
-            val crownTopY = minY - faceSpanY * 0.14f
-            val eyeLineY = (landmarks[33].y() + landmarks[263].y()) * 0.5f
-
-            FaceMetrics(
-                minRawX = minX,
-                maxRawX = maxX,
-                minY = crownTopY,
-                maxY = maxY,
-                eyeLineY = eyeLineY
+            FaceOutcome(
+                metrics = FaceMetrics(minX, maxX, crownTopY, maxY, eyeLineY),
+                blinkLeft = blinkL,
+                blinkRight = blinkR,
+                facingDirectionX = facingX
             )
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun runPoseLandmarker(bitmap: Bitmap): PoseMetrics? = synchronized(modelLock) {
+    private fun runPoseLandmarker(bitmap: Bitmap): PoseOutcome? = synchronized(modelLock) {
         if (poseLoadFailed || closed.get()) return null
         val detector = poseLandmarker ?: try {
             val options = PoseLandmarker.PoseLandmarkerOptions.builder()
@@ -352,38 +605,24 @@ class LiveCoachAnalyzer(
                 detector.detect(mpImage)
             } finally {
                 mpImage.close()
-                if (argbBitmap !== bitmap) {
-                    argbBitmap.recycle()
-                }
+                if (argbBitmap !== bitmap) argbBitmap.recycle()
             }
             val landmarks = result.landmarks().firstOrNull() ?: return null
             if (landmarks.size < 33) return null
 
-            var minX = 1f
-            var maxX = 0f
-            var minY = 1f
-            var maxY = 0f
+            var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
             var anyVisible = false
-
             val keyBodyIndices = intArrayOf(
                 0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
             )
-            var leftCut = false
-            var rightCut = false
-            var feetCut = false
-
+            var leftCut = false; var rightCut = false; var feetCut = false
             for (idx in keyBodyIndices) {
                 val lm = landmarks[idx]
-                val vis = lm.visibility().orElse(1f)
-                if (vis < 0.35f) continue
+                if (lm.visibility().orElse(1f) < 0.35f) continue
                 anyVisible = true
-                val x = lm.x()
-                val y = lm.y()
-                if (x < minX) minX = x
-                if (x > maxX) maxX = x
-                if (y < minY) minY = y
-                if (y > maxY) maxY = y
-
+                val x = lm.x(); val y = lm.y()
+                if (x < minX) minX = x; if (x > maxX) maxX = x
+                if (y < minY) minY = y; if (y > maxY) maxY = y
                 if (x < CoachEngine.EDGE_MARGIN_SIDE) leftCut = true
                 if (x > 1f - CoachEngine.EDGE_MARGIN_SIDE) rightCut = true
                 if (idx >= 27 && y > CoachEngine.EDGE_MARGIN_BOTTOM) feetCut = true
@@ -391,30 +630,91 @@ class LiveCoachAnalyzer(
             if (!anyVisible) return null
 
             val nose = landmarks[0]
+            val shoulderMidX = (landmarks[11].x() + landmarks[12].x()) * 0.5f
             val shoulderMidY = (landmarks[11].y() + landmarks[12].y()) * 0.5f
             val approxHeadHeight = ((shoulderMidY - nose.y()) * 0.75f).coerceIn(0.03f, 0.14f)
             val headTopY = nose.y() - approxHeadHeight
+            val missingFeet = (landmarks[27].visibility().orElse(0f) < 0.4f &&
+                landmarks[28].visibility().orElse(0f) < 0.4f) &&
+                (landmarks[25].visibility().orElse(0f) > 0.45f ||
+                    landmarks[26].visibility().orElse(0f) > 0.45f)
 
-            val ankleLeftVis = landmarks[27].visibility().orElse(0f)
-            val ankleRightVis = landmarks[28].visibility().orElse(0f)
-            val kneeLeftVis = landmarks[25].visibility().orElse(0f)
-            val kneeRightVis = landmarks[26].visibility().orElse(0f)
-            val missingFeet = (ankleLeftVis < 0.4f && ankleRightVis < 0.4f) &&
-                (kneeLeftVis > 0.45f || kneeRightVis > 0.45f)
+            val spanX = (maxX - minX).coerceAtLeast(0.08f)
+            val facingX = ((nose.x() - shoulderMidX) / (spanX * 0.4f)).coerceIn(-1f, 1f)
 
-            PoseMetrics(
-                minRawX = minX,
-                maxRawX = maxX,
-                minY = headTopY,
-                maxY = maxY,
-                headY = headTopY,
-                hasHeadCutOff = headTopY < CoachEngine.EDGE_MARGIN_TOP,
-                hasFeetCutOff = feetCut || missingFeet,
-                hasLeftJointCutOff = leftCut,
-                hasRightJointCutOff = rightCut
+            PoseOutcome(
+                metrics = PoseMetrics(
+                    minRawX = minX,
+                    maxRawX = maxX,
+                    minY = headTopY,
+                    maxY = maxY,
+                    headY = headTopY,
+                    hasHeadCutOff = headTopY < CoachEngine.EDGE_MARGIN_TOP,
+                    hasFeetCutOff = feetCut || missingFeet,
+                    hasLeftJointCutOff = leftCut,
+                    hasRightJointCutOff = rightCut
+                ),
+                facingDirectionX = facingX
             )
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun runObjectDetector(bitmap: Bitmap): List<DetectedSubject> = synchronized(modelLock) {
+        if (objectLoadFailed || closed.get()) return emptyList()
+        val detector = objectDetector ?: try {
+            val options = ObjectDetector.ObjectDetectorOptions.builder()
+                .setBaseOptions(
+                    BaseOptions.builder()
+                        .setModelAssetPath(OBJECT_MODEL_ASSET)
+                        .setDelegate(Delegate.CPU)
+                        .build()
+                )
+                .setRunningMode(RunningMode.IMAGE)
+                .setMaxResults(5)
+                .setScoreThreshold(0.42f)
+                .build()
+            ObjectDetector.createFromOptions(context, options).also { objectDetector = it }
+        } catch (t: Throwable) {
+            objectLoadFailed = true
+            onModelError("Object lock unavailable: ${t.javaClass.simpleName}: ${t.localizedMessage ?: "model load failed"}")
+            return emptyList()
+        }
+
+        return try {
+            val argbBitmap = ensureArgb8888(bitmap)
+            val mpImage = BitmapImageBuilder(argbBitmap).build()
+            val result = try {
+                detector.detect(mpImage)
+            } finally {
+                mpImage.close()
+                if (argbBitmap !== bitmap) argbBitmap.recycle()
+            }
+            val w = bitmap.width.toFloat().coerceAtLeast(1f)
+            val h = bitmap.height.toFloat().coerceAtLeast(1f)
+            result.detections().mapIndexedNotNull { index, det ->
+                val cat = det.categories().firstOrNull() ?: return@mapIndexedNotNull null
+                val box = det.boundingBox()
+                val rect = NormalizedRect(
+                    left = box.left / w,
+                    top = box.top / h,
+                    right = box.right / w,
+                    bottom = box.bottom / h
+                ).clamped()
+                if (rect.area < 0.015f) return@mapIndexedNotNull null
+                val label = cat.categoryName()?.ifBlank { "Subject" } ?: "Subject"
+                val kind = if (label.equals("person", ignoreCase = true)) SubjectKind.PERSON else SubjectKind.OBJECT
+                DetectedSubject(
+                    id = "obj_${label}_$index",
+                    kind = kind,
+                    label = label.replaceFirstChar { it.uppercase() },
+                    box = rect,
+                    confidence = cat.score()
+                )
+            }
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
@@ -433,29 +733,25 @@ class LiveCoachAnalyzer(
             copyPixelsFromBuffer(ByteBuffer.wrap(packed))
         }
         if (rotation == 0) return rawBitmap
-
         val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-        // filter = false is significantly faster for CPU-bound MediaPipe downscaled input.
         val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, false)
-        if (rotated !== rawBitmap) {
-            rawBitmap.recycle()
-        }
+        if (rotated !== rawBitmap) rawBitmap.recycle()
         return rotated
     }
 
     override fun close() {
         if (closed.getAndSet(true)) return
         synchronized(modelLock) {
-            try {
-                faceLandmarker?.close()
-            } catch (_: Throwable) {
-            }
-            try {
-                poseLandmarker?.close()
-            } catch (_: Throwable) {
-            }
+            runCatching { faceLandmarker?.close() }
+            runCatching { poseLandmarker?.close() }
+            runCatching { objectDetector?.close() }
+            runCatching { uniSalRunner?.close() }
+            runCatching { mlsdRunner?.close() }
             faceLandmarker = null
             poseLandmarker = null
+            objectDetector = null
+            uniSalRunner = null
+            mlsdRunner = null
         }
         synchronized(snapshotLock) {
             latestRgbaCopy = null
@@ -463,8 +759,9 @@ class LiveCoachAnalyzer(
     }
 
     companion object {
-        const val MIN_ANALYSIS_INTERVAL_MS = 165L
+        const val MIN_ANALYSIS_INTERVAL_MS = 145L
         private const val FACE_MODEL_ASSET = "face_landmarker.task"
         private const val POSE_MODEL_ASSET = "pose_landmarker_lite.task"
+        private const val OBJECT_MODEL_ASSET = "efficientdet_lite0_int8.tflite"
     }
 }

@@ -26,7 +26,10 @@ data class CameraCapabilities(
     val hasFlashUnit: Boolean,
     val exposureMinIndex: Int,
     val exposureMaxIndex: Int,
-    val exposureStepEv: Float
+    val exposureStepEv: Float,
+    val minZoomRatio: Float = 1f,
+    val maxZoomRatio: Float = 1f,
+    val zoomRatio: Float = 1f
 )
 
 /**
@@ -161,12 +164,20 @@ class CameraController(private val context: Context) {
                     boundCamera.cameraControl.setExposureCompensationIndex(0)
                 }
 
+                val zoomState = boundCamera.cameraInfo.zoomState.value
+                val minZoom = zoomState?.minZoomRatio ?: 1f
+                val maxZoom = zoomState?.maxZoomRatio ?: 1f
+                val currentZoom = zoomState?.zoomRatio ?: 1f
+
                 onCapabilitiesReady(
                     CameraCapabilities(
                         hasFlashUnit = boundCamera.cameraInfo.hasFlashUnit(),
                         exposureMinIndex = if (exposureState.isExposureCompensationSupported) range.lower else 0,
                         exposureMaxIndex = if (exposureState.isExposureCompensationSupported) range.upper else 0,
-                        exposureStepEv = step
+                        exposureStepEv = step,
+                        minZoomRatio = minZoom,
+                        maxZoomRatio = maxZoom,
+                        zoomRatio = currentZoom
                     )
                 )
             } catch (t: Throwable) {
@@ -200,6 +211,23 @@ class CameraController(private val context: Context) {
         val range = boundCamera.cameraInfo.exposureState.exposureCompensationRange
         val clamped = index.coerceIn(range.lower, range.upper)
         boundCamera.cameraControl.setExposureCompensationIndex(clamped)
+    }
+
+    fun setZoomRatio(ratio: Float): Float? {
+        val boundCamera = camera ?: return null
+        val state = boundCamera.cameraInfo.zoomState.value ?: return null
+        val clamped = ratio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        boundCamera.cameraControl.setZoomRatio(clamped)
+        return clamped
+    }
+
+    fun currentZoomRange(): Triple<Float, Float, Float> {
+        val state = camera?.cameraInfo?.zoomState?.value
+        return Triple(
+            state?.zoomRatio ?: 1f,
+            state?.minZoomRatio ?: 1f,
+            state?.maxZoomRatio ?: 1f
+        )
     }
 
     fun focusAt(x: Float, y: Float) {

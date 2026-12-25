@@ -12,8 +12,8 @@ android {
         applicationId = "com.personal.cameracoach"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.3.1"
+        versionCode = 7
+        versionName = "0.4.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -75,7 +75,7 @@ android {
     }
 
     androidResources {
-        noCompress += "task"
+        noCompress += listOf("task", "tflite", "litertlm")
     }
 
     packaging {
@@ -110,6 +110,8 @@ dependencies {
     implementation(libs.mediapipe.tasks.retrieval)
     // tasks-retrieval:1.2.3 (through 1.5.0) pins litertlm-android:0.17.0-alpha1, which omits ActivationDataType.
     implementation(libs.litertlm.android)
+    // LiteRT 2.5.0 CPU/XNNPACK runtime (minSdk 24, zero permissions, no GPU bloat).
+    implementation(libs.litert.runtime)
 
     testImplementation(libs.junit)
 }

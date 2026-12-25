@@ -9,6 +9,8 @@ import com.personal.cameracoach.coach.CoachEngine
 import com.personal.cameracoach.coach.CoachFrameInput
 import com.personal.cameracoach.coach.CoachMode
 import com.personal.cameracoach.coach.TipStabilizer
+import com.personal.cameracoach.director.DirectorSnapshot
+import com.personal.cameracoach.director.HudMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,9 +39,54 @@ class CameraViewModel : ViewModel() {
                 exposureMinIndex = capabilities.exposureMinIndex,
                 exposureMaxIndex = capabilities.exposureMaxIndex,
                 exposureStepEv = capabilities.exposureStepEv,
-                exposureIndex = 0
+                exposureIndex = 0,
+                minZoomRatio = capabilities.minZoomRatio,
+                maxZoomRatio = capabilities.maxZoomRatio,
+                zoomRatio = capabilities.zoomRatio
             )
         }
+    }
+
+    fun onZoomRatioChanged(ratio: Float) {
+        _uiState.update { it.copy(zoomRatio = ratio) }
+    }
+
+    fun cycleHudMode(): HudMode {
+        var next = HudMode.X_RAY
+        _uiState.update {
+            next = it.hudMode.next()
+            it.copy(
+                hudMode = next,
+                coachEnabled = next != HudMode.OFF
+            )
+        }
+        return next
+    }
+
+    fun toggleHaptics(): Boolean {
+        var updated = true
+        _uiState.update {
+            updated = !it.hapticsEnabled
+            it.copy(hapticsEnabled = updated)
+        }
+        return updated
+    }
+
+    fun togglePeakShutter(): Boolean {
+        var updated = true
+        _uiState.update {
+            updated = !it.peakShutterEnabled
+            it.copy(peakShutterEnabled = updated)
+        }
+        return updated
+    }
+
+    fun setWaitingPeakShutter(waiting: Boolean) {
+        _uiState.update { it.copy(isWaitingPeakShutter = waiting) }
+    }
+
+    fun onDirectorSnapshot(snapshot: DirectorSnapshot) {
+        _uiState.update { it.copy(directorSnapshot = snapshot) }
     }
 
     fun toggleFlash(): FlashOption {
@@ -63,8 +110,10 @@ class CameraViewModel : ViewModel() {
             current.copy(
                 lensFacing = nextLens,
                 exposureIndex = 0,
+                zoomRatio = 1f,
                 focusIndicator = null,
                 activeTip = null,
+                directorSnapshot = DirectorSnapshot(),
                 autoShutterProgress = 0f
             )
         }
@@ -76,7 +125,8 @@ class CameraViewModel : ViewModel() {
             it.copy(
                 coachMode = mode,
                 activeTip = null,
-                autoShutterProgress = 0f
+                autoShutterProgress = 0f,
+                peakShutterEnabled = mode.usesFaceModel || mode.usesPoseModel
             )
         }
     }

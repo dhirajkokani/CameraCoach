@@ -5,6 +5,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import com.personal.cameracoach.coach.CoachMode
 import com.personal.cameracoach.coach.CoachTip
+import com.personal.cameracoach.director.DirectorSnapshot
+import com.personal.cameracoach.director.HudMode
 
 enum class FlashOption(val imageCaptureMode: Int, val label: String) {
     OFF(ImageCapture.FLASH_MODE_OFF, "Off"),
@@ -32,7 +34,15 @@ data class CameraUiState(
     val showLevel: Boolean = true,
     val coachMode: CoachMode = CoachMode.PORTRAIT,
     val coachEnabled: Boolean = true,
+    val hudMode: HudMode = HudMode.X_RAY,
+    val hapticsEnabled: Boolean = true,
+    val peakShutterEnabled: Boolean = true,
+    val isWaitingPeakShutter: Boolean = false,
     val activeTip: CoachTip? = null,
+    val directorSnapshot: DirectorSnapshot = DirectorSnapshot(),
+    val zoomRatio: Float = 1f,
+    val minZoomRatio: Float = 1f,
+    val maxZoomRatio: Float = 1f,
     val autoShutterEnabled: Boolean = false,
     val autoShutterProgress: Float = 0f,
     val exposureIndex: Int = 0,

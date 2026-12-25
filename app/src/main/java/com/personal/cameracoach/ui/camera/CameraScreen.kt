@@ -116,9 +116,18 @@ import com.personal.cameracoach.sensor.LevelSensorManager
 import com.personal.cameracoach.ui.ideas.ShotIdeasSheet
 import com.personal.cameracoach.ui.ideas.ShotIdeasUiState
 import com.personal.cameracoach.ui.ideas.rememberStyleBitmap
+import android.os.SystemClock
+import com.personal.cameracoach.director.HudMode
+import com.personal.cameracoach.director.PeakShutterController
+import com.personal.cameracoach.director.RangefinderHaptics
+import com.personal.cameracoach.director.SubjectFramingSolver
+import com.personal.cameracoach.ui.director.VisualDirectorHud
 import com.personal.cameracoach.ui.theme.CameraAmber
+import com.personal.cameracoach.ui.theme.CameraCyan
 import com.personal.cameracoach.ui.theme.CameraEmerald
 import com.personal.cameracoach.ui.theme.CameraSurface
+import androidx.compose.material.icons.outlined.Vibration
+import androidx.compose.material.icons.outlined.ZoomIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -238,9 +247,13 @@ fun CameraScreen(
     val autoShutterOffText = stringResource(R.string.auto_shutter_off)
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
-    val triggerCapture: () -> Unit = remember(cameraController, viewModel, savedText, captureErrorText, view) {
+    val rangefinderHaptics = remember(context) { RangefinderHaptics(context.applicationContext) }
+    val peakShutterController = remember { PeakShutterController() }
+
+    val executeImmediateCapture: () -> Unit = remember(cameraController, viewModel, savedText, captureErrorText, view) {
         {
             if (!viewModel.uiState.value.isCapturing) {
+                viewModel.setWaitingPeakShutter(false)
                 view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 viewModel.onCaptureStarted()
                 cameraController.capturePhoto(
@@ -255,15 +268,91 @@ fun CameraScreen(
         }
     }
 
-    val liveCoachAnalyzer = remember(context, levelSensorManager, viewModel, mainExecutor) {
+    val triggerCapture: () -> Unit = remember(
+        cameraController,
+        viewModel,
+        peakShutterController,
+        executeImmediateCapture,
+        coroutineScope
+    ) {
+        {
+            val s = viewModel.uiState.value
+            if (!s.isCapturing && !peakShutterController.isWaiting) {
+                val ds = s.directorSnapshot
+                val canUsePeak = s.peakShutterEnabled && (s.coachMode.usesFaceModel || s.coachMode.usesPoseModel)
+                val fireNow = peakShutterController.onShutterPressed(
+                    enabled = canUsePeak,
+                    nowMs = SystemClock.elapsedRealtime(),
+                    hasFace = ds.hasFaceDetected,
+                    blinkLeft = ds.blinkLeft,
+                    blinkRight = ds.blinkRight,
+                    motionMagnitude = levelSensorManager.levelState.value.motionMagnitude
+                )
+                if (fireNow) {
+                    executeImmediateCapture()
+                } else {
+                    viewModel.setWaitingPeakShutter(true)
+                    // Guarantee capture never exceeds 450 ms even if no analyzer tick arrives.
+                    coroutineScope.launch {
+                        delay(PeakShutterController.MAX_WAIT_MS + 10L)
+                        val latest = viewModel.uiState.value.directorSnapshot
+                        if (peakShutterController.poll(
+                                nowMs = SystemClock.elapsedRealtime(),
+                                hasFace = latest.hasFaceDetected,
+                                blinkLeft = latest.blinkLeft,
+                                blinkRight = latest.blinkRight,
+                                motionMagnitude = levelSensorManager.levelState.value.motionMagnitude
+                            )
+                        ) {
+                            executeImmediateCapture()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val liveCoachAnalyzer = remember(
+        context,
+        levelSensorManager,
+        cameraController,
+        viewModel,
+        rangefinderHaptics,
+        peakShutterController,
+        executeImmediateCapture,
+        mainExecutor
+    ) {
         LiveCoachAnalyzer(
             context = context.applicationContext,
             levelStateProvider = { levelSensorManager.levelState.value },
+            zoomStateProvider = { cameraController.currentZoomRange() },
             onFrameAnalyzed = { frameInput ->
                 mainExecutor.execute {
                     val shouldCapture = viewModel.onCoachFrame(frameInput)
                     if (shouldCapture) {
                         triggerCapture()
+                    }
+                }
+            },
+            onDirectorUpdate = { snapshot ->
+                mainExecutor.execute {
+                    viewModel.onDirectorSnapshot(snapshot)
+                    val s = viewModel.uiState.value
+                    rangefinderHaptics.update(
+                        convergenceScore = snapshot.convergenceScore,
+                        isLocked = snapshot.isFullyLocked,
+                        enabled = s.hapticsEnabled && s.hudMode != HudMode.OFF,
+                        nowMs = SystemClock.elapsedRealtime()
+                    )
+                    if (peakShutterController.poll(
+                            nowMs = SystemClock.elapsedRealtime(),
+                            hasFace = snapshot.hasFaceDetected,
+                            blinkLeft = snapshot.blinkLeft,
+                            blinkRight = snapshot.blinkRight,
+                            motionMagnitude = levelSensorManager.levelState.value.motionMagnitude
+                        )
+                    ) {
+                        executeImmediateCapture()
                     }
                 }
             },
@@ -402,10 +491,12 @@ fun CameraScreen(
         }
     }
 
-    // Keep analyzer config synced instantly when mode or lens changes (no CameraX rebind for mode switch).
-    LaunchedEffect(uiState.coachMode, uiState.lensFacing, uiState.coachEnabled) {
+    // Keep analyzer config synced instantly when mode, HUD mode, or lens changes (no CameraX rebind).
+    LaunchedEffect(uiState.coachMode, uiState.hudMode, uiState.lensFacing, uiState.coachEnabled) {
+        rangefinderHaptics.reset()
         liveCoachAnalyzer.updateConfig(
             mode = uiState.coachMode,
+            hudMode = uiState.hudMode,
             frontCamera = uiState.lensFacing == CameraSelector.LENS_FACING_FRONT,
             enabled = uiState.coachEnabled
         )
@@ -466,16 +557,28 @@ fun CameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Full-screen CameraX preview with tap-to-focus gesture.
+        // Full-screen CameraX preview with tap-to-focus + tap-to-lock subject gesture.
         AndroidView(
             factory = { previewView },
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(cameraController) {
+                .pointerInput(cameraController, liveCoachAnalyzer) {
                     detectTapGestures { offset ->
+                        val locked = if (viewModel.uiState.value.hudMode != HudMode.OFF) {
+                            liveCoachAnalyzer.onTapAtScreen(
+                                viewX = offset.x,
+                                viewY = offset.y,
+                                viewWidth = previewView.width.toFloat(),
+                                viewHeight = previewView.height.toFloat()
+                            )
+                        } else {
+                            false
+                        }
                         cameraController.focusAt(offset.x, offset.y)
                         viewModel.onTapToFocus(offset.x, offset.y)
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        view.performHapticFeedback(
+                            if (locked) HapticFeedbackConstants.VIRTUAL_KEY else HapticFeedbackConstants.CLOCK_TICK
+                        )
                     }
                 }
         )
@@ -497,6 +600,13 @@ fun CameraScreen(
             RuleOfThirdsGrid()
         }
 
+        // 60 FPS gliding Leica/rangefinder Visual Director X-Ray HUD
+        VisualDirectorHud(
+            snapshot = uiState.directorSnapshot,
+            hudMode = uiState.hudMode,
+            levelMode = levelState.mode
+        )
+
         // Horizon / Flat-lay level indicator
         if (uiState.showLevel) {
             LevelIndicator(levelState = levelState)
@@ -508,7 +618,7 @@ fun CameraScreen(
         // Brief shutter flash feedback
         ShutterFlashOverlay(flashTick = uiState.shutterFlashTick)
 
-        // Top controls bar + Coach mode strip
+        // Top controls bar + Coach mode strip + compact HUD/Peak/Haptics strip
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -545,9 +655,92 @@ fun CameraScreen(
                     viewModel.selectCoachMode(mode)
                 }
             )
+
+            // Minimal rangefinder toggles: X-Ray/Minimal/Off | Peak | Haptics
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .border(
+                            1.dp,
+                            if (uiState.hudMode == HudMode.X_RAY) CameraCyan.copy(alpha = 0.65f)
+                            else Color.White.copy(alpha = 0.22f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.cycleHudMode()
+                        }
+                ) {
+                    Text(
+                        text = uiState.hudMode.label,
+                        color = if (uiState.hudMode == HudMode.OFF) Color.White.copy(alpha = 0.55f) else Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
+                val peakActive = uiState.peakShutterEnabled && (uiState.coachMode.usesFaceModel || uiState.coachMode.usesPoseModel)
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .border(
+                            1.dp,
+                            if (peakActive) CameraEmerald.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.20f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            viewModel.togglePeakShutter()
+                        }
+                ) {
+                    Text(
+                        text = if (uiState.isWaitingPeakShutter) "Peak…" else "Peak",
+                        color = if (peakActive) CameraEmerald else Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
+                Surface(
+                    color = CameraSurface,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .border(
+                            1.dp,
+                            if (uiState.hapticsEnabled) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.14f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            viewModel.toggleHaptics()
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Vibration,
+                            contentDescription = "Toggle haptics",
+                            tint = if (uiState.hapticsEnabled) Color.White else Color.White.copy(alpha = 0.35f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
         }
 
-        // Bottom controls column (status/tip pill + Coach Me button + exposure slider + shutter row)
+        // Bottom controls column (status/micro-pill + 1-tap zoom chip + Coach Me + exposure slider + shutter row)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -587,7 +780,62 @@ fun CameraScreen(
                 }
             }
 
-            if (uiState.coachEnabled) {
+            // Minimal 2–3 word micro-pill in X-Ray mode (with 1-tap Zoom action), or classic tip pill in Minimal mode.
+            val ds = uiState.directorSnapshot
+            val suggestedZoom = ds.attention.distraction?.suggestedZoomRatio
+                ?: ds.targetGuide?.suggestedZoomRatio
+            val chipLabel = ds.activeChipLabel
+            if (uiState.hudMode == HudMode.X_RAY && chipLabel != null) {
+                val isZoomChip = suggestedZoom != null && chipLabel.startsWith("Zoom")
+                val accent = when {
+                    ds.isFullyLocked || chipLabel == "LEVEL WALLS" -> CameraEmerald
+                    chipLabel == "PORTAL" -> CameraCyan
+                    else -> Color.White
+                }
+                Surface(
+                    color = Color(0xCC0D1117),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .padding(bottom = 8.dp)
+                        .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .then(
+                            if (isZoomChip) {
+                                Modifier.clickable {
+                                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                    val applied = cameraController.setZoomRatio(suggestedZoom)
+                                    if (applied != null) {
+                                        viewModel.onZoomRatioChanged(applied)
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isZoomChip) {
+                            Icon(
+                                imageVector = Icons.Outlined.ZoomIn,
+                                contentDescription = null,
+                                tint = CameraEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = chipLabel,
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.4.sp
+                        )
+                    }
+                }
+            } else if (uiState.hudMode == HudMode.MINIMAL && uiState.coachEnabled) {
                 LiveCoachTipPill(
                     tip = uiState.activeTip,
                     autoShutterEnabled = uiState.autoShutterEnabled,

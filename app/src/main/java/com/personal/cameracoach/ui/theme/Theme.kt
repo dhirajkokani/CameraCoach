@@ -5,8 +5,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val CameraEmerald = Color(0xFF4ADE80)
-val CameraAmber = Color(0xFFFBBF24)
+val CameraEmerald = Color(0xFF10B981)
+val CameraCrimson = Color(0xFFEF4444)
+val CameraCyan = Color(0xFF38BDF8)
+val CameraAmber = Color(0xFFF59E0B)
 val CameraScrim = Color(0x99000000)
 val CameraSurface = Color(0xCC121418)
 val CameraOnDark = Color(0xFFF8FAFC)
